@@ -177,6 +177,8 @@ def menu(client):
                     payload['seconds'] = float(input('Demora en segundos [2]: ').strip() or '2')
             elif action == 'gcode':
                 payload['script'] = input('G-code: ')
+            elif action == 'pause':
+                payload.update(source='web', reason='manual')
             client.action(action, **payload)
             print('\nOK: ' + selected['label'])
         except ValueError as error:
@@ -188,9 +190,13 @@ def parser():
     result.add_argument('--url', default=DEFAULT_URL, help='Servidor falso (por defecto %(default)s)')
     result.add_argument('--json', action='store_true', help='Salida JSON para scripts')
     commands = result.add_subparsers(dest='command')
-    for name in ('menu', 'status', 'files', 'pause', 'resume', 'cancel', 'complete', 'standby',
+    for name in ('menu', 'status', 'files', 'resume', 'cancel', 'complete', 'standby',
                  'recover', 'disconnect', 'disconnect_ws', 'emergency', 'shutdown', 'clear_faults'):
         commands.add_parser(name)
+    pause = commands.add_parser('pause')
+    pause.add_argument('--source', choices=('unknown', 'sensor', 'gcode', 'web', 'screen', 'ai'), default='web')
+    pause.add_argument('--reason', default='manual')
+    pause.add_argument('--detail', default='')
     serve = commands.add_parser('serve', help='Iniciar servidor interactivo en primer plano')
     serve.add_argument('--bind', default='0.0.0.0')
     serve.add_argument('--port', default=17125, type=int)

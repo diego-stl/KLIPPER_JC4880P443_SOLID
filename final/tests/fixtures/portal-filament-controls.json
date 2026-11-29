@@ -1,0 +1,77 @@
+{
+  "description": "Intentional Portal UI revision: portal-filament-controls",
+  "cases": {
+    "view_03": {
+      "geometry_sha256": "4d3572a9612eb53413c1c5d23df45cd399842b4e8200d1855fd495f86c5fb48b"
+    },
+    "view_04": {
+      "geometry_sha256": "8fcb18b8bbdf9f6ce11788144040b7442074151ca5b64c0a1108f332d9cd12d3",
+      "widgets": 74,
+      "protected_styles": {
+        "sha256": "b26ec12b6cfb1c6e4aa52e082ab2d49d4ee56dee20d11f6e329f859348fb9473",
+        "control_records": 1372,
+        "painted_scrollbars": 0
+      }
+    },
+    "material_dropdown": {
+      "geometry_sha256": "fef47eb625b61c3d586d6ad24560f21c15b8dda92acba393d50e3c5393981b06",
+      "widgets": 74,
+      "protected_styles": {
+        "sha256": "67a95e92fbb6e07f3a072f60e05152668913fb72c2381587c5952585d62bb652",
+        "control_records": 1470,
+        "painted_scrollbars": 0
+      }
+    },
+    "step_dropdown": {
+      "geometry_sha256": "4242b907950a6811fa056d95ea4100a21d618e4fd77081f92de7c797dbd3dace",
+      "widgets": 74,
+      "protected_styles": {
+        "sha256": "67a95e92fbb6e07f3a072f60e05152668913fb72c2381587c5952585d62bb652",
+        "control_records": 1470,
+        "painted_scrollbars": 0
+      }
+    },
+    "target_keypad": {
+      "geometry_sha256": "4c6d5744bb40386b0b62e9bbab05fb62fa8b8e57b12c9ca6ede8ee10722ec33e",
+      "widgets": 112,
+      "protected_styles": {
+        "sha256": "30e1c8fbc8db1330f2ac0b931c6feae465f51a696eb0ffdb829c46e58ec0e6c6",
+        "control_records": 2744,
+        "painted_scrollbars": 0
+      }
+    },
+    "filament_idle": {
+      "geometry_sha256": "d7557aa2f4dbbf0ee2d7a49042ace57663339d5b824f580e16379c23c15048b2",
+      "widgets": 107,
+      "protected_styles": {
+        "sha256": "724777ad51214630c312b2eee4b18345f1ed622be224b303527b7de1aa289489",
+        "control_records": 1666,
+        "painted_scrollbars": 0
+      },
+      "thermal_pixels": {},
+      "text_button_pixels": {}
+    },
+    "filament_paused": {
+      "geometry_sha256": "41185267ab501c39f2d05047a8069595d70c141c125428171117be4b10f883df",
+      "widgets": 78,
+      "protected_styles": {
+        "sha256": "ccb3be6c6569c2385ffe181642bc1e0ea335a7254f6a8773c298dfcfc2ba8148",
+        "control_records": 294,
+        "painted_scrollbars": 0
+      },
+      "thermal_pixels": {},
+      "text_button_pixels": {}
+    },
+    "filament_cold": {
+      "geometry_sha256": "54427bcb1b1d3a4e63c39f6eb924e5ba0a46541e72249e4fac322571595e1aed",
+      "widgets": 107,
+      "protected_styles": {
+        "sha256": "724777ad51214630c312b2eee4b18345f1ed622be224b303527b7de1aa289489",
+        "control_records": 1666,
+        "painted_scrollbars": 0
+      },
+      "thermal_pixels": {},
+      "text_button_pixels": {}
+    }
+  }
+}

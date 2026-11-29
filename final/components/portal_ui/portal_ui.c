@@ -40,7 +40,6 @@
 #define STARTUP_GOLD 0xEEAE2E
 #define STARTUP_YELLOW 0xFFFF00
 #define STARTUP_INK 0x17130B
-#define FILAMENT_STEP_MM 50
 #define PORTAL_ACTION_BLUE 0x00688F
 #define PORTAL_ACTION_RED 0xA32632
 #define PORTAL_ACTION_AMBER 0x924500
@@ -54,6 +53,7 @@ enum {
     DO_EDIT_HOTEND,DO_EDIT_BED,DO_MATERIAL_APPLY,DO_COOL,DO_HOME_X,DO_HOME_Y,
     DO_HOME_Z,DO_HOME_ALL,DO_MOTORS_OFF,DO_X_MINUS,DO_X_PLUS,DO_Y_MINUS,
     DO_Y_PLUS,DO_Z_MINUS,DO_Z_PLUS,DO_DETAILS,DO_AUDIO_TEST,DO_LAST_JOB,DO_RESET_JOB,DO_NETWORK,DO_TUNING,DO_SAVER_TEST,DO_MACROS_BACK,
+    DO_FILAMENT,DO_PAUSE_INFO,
     DO_VIEW=100,DO_FILE=200,DO_MACRO_SELECT=300,DO_OBJECT=400
 };
 typedef struct {
@@ -100,6 +100,16 @@ static const unsigned TUNING_MIN[]={10,50,0},TUNING_MAX[]={200,150,100};
 static lv_obj_t *s_target_text;
 static char s_target_digits[8];
 static bool s_target_bed;
+enum { F_TEMP_MINUS, F_TEMP_PLUS, F_HEAT, F_OFF, F_AMOUNT_MINUS,
+       F_AMOUNT_PLUS, F_EXTRUDE, F_RETRACT, F_CLOSE };
+#define FILAMENT_CONTEXT_BASE 0x46494c00U
+static lv_obj_t *s_filament_controls[F_CLOSE+1],*s_filament_current,*s_filament_target,
+    *s_filament_draft,*s_filament_amount_text,*s_filament_status,*s_filament_entry;
+static unsigned s_filament_amount=10,s_filament_temperature=200;
+static bool s_filament_pending;
+static uint32_t s_filament_job,s_filament_pending_generation;
+static klipper_state_t s_filament_state,s_filament_raw_state;
+static portal_view_t s_filament_view;
 typedef struct {
     lv_obj_t *slider,*text;
     uint8_t value,before_drag;
@@ -116,10 +126,14 @@ static portal_core_clip_kind_t wanted_clip(void);
 #endif
 static lv_obj_t *s_standby_connected_actions[4];
 static lv_obj_t *s_progress_text[2],*s_print_file[2],*s_print_state[2];
+static lv_obj_t *s_pause_reason,*s_pause_origin;
+static uint32_t s_pause_info_job;
+static klipper_pause_source_t s_pause_info_source;
+static bool s_pause_info_confirmed;
 static lv_obj_t *s_start_status,*s_start_log,*s_start_wifi,*s_start_klipper;
 static lv_obj_t *s_standby_status;
 static lv_obj_t *s_tool_current[2],*s_tool_target[2],*s_axis_position[3],*s_material,*s_step;
-static lv_obj_t *s_timeout,*s_network_text,*s_settings_tuning,*s_macros_tuning,*s_macros_back,*s_macros_state;
+static lv_obj_t *s_timeout,*s_network_text,*s_settings_tuning,*s_macros_back,*s_macros_state;
 static lv_obj_t *s_error_body,*s_error_more;
 static uint32_t s_displayed_error_revision=UINT32_MAX,s_displayed_error_generation=UINT32_MAX;
 static lv_obj_t *s_audio_switch,*s_volume_slider,*s_volume_text,*s_audio_test,*s_audio_status;
@@ -555,6 +569,25 @@ static void create_standby(void)
     s_standby_connected_actions[2]=button(s,"MACROS","macro",360,324,208,144,CYAN,DO_VIEW+PORTAL_MACROS);
     s_standby_connected_actions[3]=button(s,"PARADA DE EMERGENCIA","stop",580,324,208,144,RED,DO_EMERGENCY);
 }
+static const char *pause_title(void)
+{
+    switch(s_printer.pause_source){
+    case K_PAUSE_FILAMENT_SENSOR:return !strcmp(s_printer.pause_reason,"filament_motion")?"Filamento detenido":
+        !strcmp(s_printer.pause_reason,"filament_runout")?"Falta de filamento":"Sensor de filamento";
+    case K_PAUSE_GCODE:return !strcmp(s_printer.pause_reason,"filament_change")?"Cambio de filamento":"Orden del G-code";
+    case K_PAUSE_WEB:return "Orden desde la web";
+    case K_PAUSE_SCREEN:return s_printer.pause_reason_confirmed?"Orden desde la pantalla":"Pausa solicitada";
+    case K_PAUSE_AI:return "Orden de una IA";
+    default:return "Motivo no informado";
+    }
+}
+static const char *pause_origin(void)
+{
+    if(s_printer.pause_source==K_PAUSE_SCREEN&&!s_printer.pause_reason_confirmed)return "Solicitud desde pantalla";
+    static const char *names[]={"Origen no identificado","Origen: Sensor de filamento","Origen: G-code","Origen: Web","Origen: Pantalla","Origen: IA"};
+    unsigned source=(unsigned)s_printer.pause_source;
+    return names[source<=K_PAUSE_AI?source:0];
+}
 static void create_printing(bool paused)
 {
     unsigned i=paused?1:0;lv_obj_t *s=s_screens[paused?PORTAL_PAUSED:PORTAL_PRINTING];
@@ -565,9 +598,17 @@ static void create_printing(bool paused)
     s_print_file[i]=label(preview,"---",14,9,304,&lv_font_montserrat_16,PORTAL_TEXT_COLOR);
     lv_obj_set_height(s_print_file[i],39);
     lv_label_set_long_mode(s_print_file[i],LV_LABEL_LONG_DOT);
-    create_preview(&s_previews[i],preview,66,45,200,180);
-    s_previews[i].empty_size=104;
-    center_label(preview,"Toca para ver detalles",12,226,308,&lv_font_montserrat_16,PORTAL_ACTION_BLUE);
+    create_preview(&s_previews[i],preview,paused?96:66,45,paused?140:200,paused?95:180);
+    s_previews[i].empty_size=paused?60:104;
+    center_label(preview,"Toca para ver detalles",12,paused?142:226,308,paused?&lv_font_montserrat_14:&lv_font_montserrat_16,PORTAL_ACTION_BLUE);
+    if(paused){
+        label(preview,"MOTIVO DE LA PAUSA",14,159,304,&lv_font_montserrat_14,PORTAL_ACTION_BLUE);
+        s_pause_reason=label(preview,"Motivo no informado",14,177,304,&lv_font_montserrat_20,PORTAL_DARK_INK);
+        lv_obj_set_height(s_pause_reason,42);lv_label_set_long_mode(s_pause_reason,LV_LABEL_LONG_DOT);
+        s_pause_origin=label(preview,"Origen no identificado",14,222,304,&lv_font_montserrat_14,PORTAL_TEXT_COLOR);
+        lv_obj_t *targets[]={s_pause_reason,s_pause_origin};
+        for(unsigned n=0;n<2;++n){lv_obj_add_flag(targets[n],LV_OBJ_FLAG_CLICKABLE);lv_obj_add_event_cb(targets[n],click,LV_EVENT_CLICKED,(void*)(uintptr_t)DO_PAUSE_INFO);}
+    }
     s_print_state[i]=label(status,paused?"EN PAUSA":"IMPRIMIENDO",14,8,304,&lv_font_montserrat_20,PORTAL_PALE_ORANGE);
     label(status,"PROGRESO",14,47,170,&lv_font_montserrat_16,WHITE);
     s_progress_text[i]=label(status,"-- %",198,37,120,&lv_font_montserrat_28,PORTAL_PALE_ORANGE);lv_obj_set_style_text_align(s_progress_text[i],LV_TEXT_ALIGN_RIGHT,0);
@@ -575,11 +616,8 @@ static void create_printing(bool paused)
     s_main_temps[i+1][1]=temperature(s,26,408,304,"CAMA","bed");
     button(s,paused?"REANUDAR":"PAUSAR",paused?"play":"pause",360,12,208,144,paused?YELLOW:ORANGE,paused?DO_RESUME:DO_PAUSE);
     button(s,"CANCELAR IMPRESIÓN","cancel",580,12,208,144,RED,DO_CANCEL);
-    char extrude[40],retract[40];
-    snprintf(extrude,sizeof(extrude),"EXTRUIR %d mm\nde filamento",FILAMENT_STEP_MM);
-    snprintf(retract,sizeof(retract),"RETRAER %d mm\nde filamento",FILAMENT_STEP_MM);
-    button(s,paused?extrude:"MACROS",paused?"extrude":"macro",360,168,208,144,CYAN,paused?DO_EXTRUDE:DO_VIEW+PORTAL_MACROS);
-    button(s,paused?retract:"EXCLUIR OBJETOS",paused?"retract":"exclude",580,168,208,144,CYAN,paused?DO_RETRACT:DO_VIEW+PORTAL_EXCLUDE);
+    button(s,paused?"FILAMENTO":"MACROS",paused?"extrude":"macro",360,168,208,144,CYAN,paused?DO_FILAMENT:DO_VIEW+PORTAL_MACROS);
+    button(s,paused?"MACROS":"EXCLUIR OBJETOS",paused?"macro":"exclude",580,168,208,144,CYAN,DO_VIEW+(paused?PORTAL_MACROS:PORTAL_EXCLUDE));
     button(s,"AJUSTES","settings",360,324,208,144,CYAN,DO_VIEW+PORTAL_SETTINGS);
     button(s,"PARADA DE EMERGENCIA","stop",580,324,208,144,RED,DO_EMERGENCY);
 }
@@ -617,6 +655,7 @@ static void create_toolhead(void)
     lv_obj_add_event_cb(s_material,dropdown_event,LV_EVENT_READY,NULL);
     lv_obj_add_event_cb(s_material,dropdown_event,LV_EVENT_VALUE_CHANGED,NULL);
     button(s,"Aplicar perfil",NULL,165,304,143,48,GREEN,DO_MATERIAL_APPLY);
+    s_filament_entry=button(s,"FILAMENTO",NULL,12,360,296,39,CYAN,DO_FILAMENT);
     lv_obj_t *cool=button(s,"","cool",12,407,296,60,CYAN,DO_COOL);
     lv_obj_set_pos(lv_obj_get_child(cool,0),12,13);
     label(cool,"Apagar calentadores",53,5,231,&lv_font_montserrat_20,PORTAL_ACTION_BLUE);
@@ -680,10 +719,6 @@ static void create_macros(void)
     lv_obj_set_height(s_macro_name,92);
     lv_label_set_long_mode(s_macro_name,LV_LABEL_LONG_DOT);
     s_macro_run=button(s,"EJECUTAR",NULL,513,233,258,55,YELLOW,DO_MACRO);
-    s_macros_tuning=button(s,"AJUSTES DE IMPRESIÓN",NULL,513,306,258,62,CYAN,DO_TUNING);
-    style_surface(s_macros_tuning,PORTAL_ACCENT_BG,0xA8CFDF,7);
-    text_color(lv_obj_get_child(s_macros_tuning,0),PORTAL_ACTION_BLUE);
-    lv_obj_set_style_bg_color(s_macros_tuning,lv_color_hex(0xC4E3EE),LV_STATE_PRESSED);
     s_macros_back=button(s,"VOLVER AL TRABAJO",NULL,513,389,258,54,CYAN,DO_MACROS_BACK);
 }
 static void create_exclude(void)
@@ -955,7 +990,7 @@ static void tuning_event(lv_event_t *event)
 static void tuning_open(void)
 {
     if(portal_saver_active()||inspection_input_blocked()||
-        (s_view!=PORTAL_SETTINGS&&s_view!=PORTAL_MACROS)||!tuning_available()){
+        s_view!=PORTAL_SETTINGS||!tuning_available()){
         toast("Ajustes disponibles durante impresión o pausa");return;
     }
     portal_network_settings_close();close_modal();s_modal_action=DO_TUNING;
@@ -994,6 +1029,107 @@ static void tuning_open(void)
     lv_obj_t *back=button(p,"CERRAR",NULL,250,383,260,52,CYAN,0);
     lv_obj_remove_event_cb(back,click);lv_obj_add_event_cb(back,tuning_event,LV_EVENT_CLICKED,(void*)(uintptr_t)9);
     tuning_update();
+}
+static bool filament_available(void)
+{
+    bool state=s_printer.raw_state==KLIPPER_STANDBY||s_printer.raw_state==KLIPPER_COMPLETE||
+        s_printer.raw_state==KLIPPER_CANCELLED||s_printer.raw_state==KLIPPER_PAUSED;
+    return state&&!s_print_pending&&!s_printer.pause_pending&&s_printer.available&&
+        s_printer.socket_connected&&s_printer.initial_snapshot&&current_endpoint();
+}
+static bool filament_context_valid(void)
+{
+    return s_modal&&s_modal_action==DO_FILAMENT&&!portal_saver_active()&&
+        !inspection_input_blocked()&&filament_available()&&
+        s_printer.endpoint_generation==s_modal_generation&&s_printer.job_id==s_filament_job&&
+        s_printer.state==s_filament_state&&s_printer.raw_state==s_filament_raw_state&&
+        s_view==s_filament_view;
+}
+static void filament_update(void)
+{
+    if(s_modal_action!=DO_FILAMENT)return;
+    if(!filament_context_valid()){close_modal();toast("Filamento cerrado: cambio el estado de la impresora");return;}
+    bool hot=s_printer.extrude_permission_valid&&s_printer.can_extrude;
+    format(s_filament_current,"%.0f °C",s_printer.hotend_temperature);
+    format(s_filament_target,"Objetivo actual: %.0f °C",s_printer.hotend_target);
+    format(s_filament_draft,"%u °C",s_filament_temperature);
+    format(s_filament_amount_text,"%u mm",s_filament_amount);
+    set_text(s_filament_status,s_filament_pending?"Orden en espera; aguarda la confirmación de Klipper.":
+        !s_printer.extrude_permission_valid?"Sin permiso de extrusión: esperando datos de Klipper.":
+        !hot?"Boquilla fría: calienta antes de extruir o retraer.":"Boquilla lista para extruir o retraer.");
+    enabled(s_filament_controls[F_TEMP_MINUS],!s_filament_pending&&s_filament_temperature>0);
+    enabled(s_filament_controls[F_TEMP_PLUS],!s_filament_pending&&s_filament_temperature<KLIPPER_FILAMENT_MAX_TEMP);
+    enabled(s_filament_controls[F_AMOUNT_MINUS],!s_filament_pending&&s_filament_amount>KLIPPER_FILAMENT_MIN_MM);
+    enabled(s_filament_controls[F_AMOUNT_PLUS],!s_filament_pending&&s_filament_amount<KLIPPER_FILAMENT_MAX_MM);
+    enabled(s_filament_controls[F_HEAT],!s_filament_pending&&s_filament_temperature>0);
+    enabled(s_filament_controls[F_OFF],!s_filament_pending);
+    enabled(s_filament_controls[F_EXTRUDE],!s_filament_pending&&hot);
+    enabled(s_filament_controls[F_RETRACT],!s_filament_pending&&hot);
+}
+static void filament_event(lv_event_t *event)
+{
+    if(portal_saver_active()||inspection_input_blocked()||s_modal_action!=DO_FILAMENT)return;
+    unsigned operation=(uintptr_t)lv_event_get_user_data(event);
+    if(operation==F_CLOSE){close_modal();return;}
+    device_network_snapshot(&s_network);klipper_client_snapshot(&s_printer);
+    if(!filament_context_valid()){close_modal();toast("El trabajo o la conexion cambio; abre Filamento de nuevo");return;}
+    if(s_filament_pending)return;
+    if(operation==F_TEMP_MINUS)s_filament_temperature=s_filament_temperature>5?s_filament_temperature-5:0;
+    else if(operation==F_TEMP_PLUS)s_filament_temperature=s_filament_temperature+5<KLIPPER_FILAMENT_MAX_TEMP?s_filament_temperature+5:KLIPPER_FILAMENT_MAX_TEMP;
+    else if(operation==F_AMOUNT_MINUS){if(s_filament_amount>KLIPPER_FILAMENT_MIN_MM)--s_filament_amount;}
+    else if(operation==F_AMOUNT_PLUS){if(s_filament_amount<KLIPPER_FILAMENT_MAX_MM)++s_filament_amount;}
+    else if(operation==F_HEAT||operation==F_OFF||operation==F_EXTRUDE||operation==F_RETRACT){
+        bool motion=operation==F_EXTRUDE||operation==F_RETRACT;
+        if(motion&&(!s_printer.extrude_permission_valid||!s_printer.can_extrude)){
+            filament_update();toast("Extrusión bloqueada: calienta la boquilla y espera a Klipper");return;
+        }
+        if(operation==F_HEAT&&!s_filament_temperature)return;
+        klipper_filament_action_t action=motion?(operation==F_EXTRUDE?K_FILAMENT_EXTRUDE:K_FILAMENT_RETRACT):K_FILAMENT_HEAT;
+        unsigned amount=motion?s_filament_amount:operation==F_OFF?0:s_filament_temperature;
+        if(klipper_client_filament(action,amount,s_modal_generation,s_filament_job,FILAMENT_CONTEXT_BASE+(unsigned)action)){
+            s_filament_pending=true;s_filament_pending_generation=s_modal_generation;
+        }else toast("No se pudo encolar la orden de filamento; revisa la impresora");
+    }
+    filament_update();
+}
+static void filament_open(void)
+{
+    device_network_snapshot(&s_network);
+    if((s_view!=PORTAL_TOOLHEAD&&s_view!=PORTAL_PAUSED)||!filament_available()){
+        toast("Filamento disponible en reposo o pausa con Klipper conectado");return;
+    }
+    portal_network_settings_close();close_modal();s_modal_action=DO_FILAMENT;
+    s_modal_generation=s_printer.endpoint_generation;s_filament_job=s_printer.job_id;
+    s_filament_state=s_printer.state;s_filament_raw_state=s_printer.raw_state;s_filament_view=s_view;
+    if(isfinite(s_printer.hotend_target)&&s_printer.hotend_target>0&&s_printer.hotend_target<=KLIPPER_FILAMENT_MAX_TEMP)
+        s_filament_temperature=(unsigned)lroundf(s_printer.hotend_target);
+    s_modal=lv_obj_create(lv_layer_top());lv_obj_remove_style_all(s_modal);lv_obj_set_size(s_modal,800,480);
+    lv_obj_set_style_bg_color(s_modal,lv_color_hex(PORTAL_BACKGROUND_COLOR),0);lv_obj_set_style_bg_opa(s_modal,LV_OPA_COVER,0);
+    portal_background(s_modal);lv_obj_add_flag(s_modal,LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_modal,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_EVENT_BUBBLE|LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_t *p=large_panel(s_modal,20,12,760,456);
+    center_label(p,"FILAMENTO",16,12,728,&lv_font_montserrat_28,PORTAL_DARK_INK);
+    lv_obj_t *thermal=colored_panel(p,16,60,350,105,PORTAL_INFO_BG);
+    label(thermal,"BOQUILLA",14,8,320,&lv_font_montserrat_16,WHITE);
+    s_filament_current=label(thermal,"",14,31,320,&lv_font_montserrat_28,PORTAL_PALE_ORANGE);
+    s_filament_target=label(thermal,"",14,73,320,&lv_font_montserrat_16,WHITE);
+    label(p,"Temperatura a enviar · paso 5 °C",16,173,350,&lv_font_montserrat_16,PORTAL_TEXT_COLOR);
+    s_filament_controls[F_TEMP_MINUS]=button(p,"","minus",16,199,58,44,CYAN,0);
+    s_filament_draft=center_label(p,"",82,207,218,&lv_font_montserrat_28,PORTAL_ACTION_AMBER);
+    s_filament_controls[F_TEMP_PLUS]=button(p,"","plus",308,199,58,44,CYAN,0);
+    s_filament_controls[F_HEAT]=button(p,"CALENTAR BOQUILLA",NULL,16,257,350,48,GREEN,0);
+    s_filament_controls[F_OFF]=button(p,"APAGAR BOQUILLA",NULL,16,318,350,48,CYAN,0);
+    lv_obj_t *quantity=large_panel(p,382,60,362,139);
+    center_label(quantity,"CANTIDAD · 1 a 50 mm",12,16,338,&lv_font_montserrat_20,PORTAL_DARK_INK);
+    s_filament_controls[F_AMOUNT_MINUS]=button(quantity,"","minus",12,65,58,52,CYAN,0);
+    s_filament_amount_text=center_label(quantity,"",78,77,206,&lv_font_montserrat_28,PORTAL_ACTION_BLUE);
+    s_filament_controls[F_AMOUNT_PLUS]=button(quantity,"","plus",292,65,58,52,CYAN,0);
+    s_filament_controls[F_EXTRUDE]=button(p,"EXTRUIR","extrude",382,219,362,62,CYAN,0);
+    s_filament_controls[F_RETRACT]=button(p,"RETRAER","retract",382,298,362,62,CYAN,0);
+    s_filament_status=center_label(p,"",16,376,728,&lv_font_montserrat_16,PORTAL_TEXT_COLOR);
+    s_filament_controls[F_CLOSE]=button(p,"CERRAR",NULL,250,402,260,42,CYAN,0);
+    for(unsigned i=0;i<=F_CLOSE;++i){lv_obj_remove_event_cb(s_filament_controls[i],click);lv_obj_add_event_cb(s_filament_controls[i],filament_event,LV_EVENT_CLICKED,(void*)(uintptr_t)i);}
+    filament_update();
 }
 static void modal_button(lv_event_t *event);
 static void modal_open(unsigned action,const char *title,const char *message,bool danger)
@@ -1167,6 +1303,7 @@ static void click(lv_event_t *event)
             if(!start_print(s_selected_file,s_printer.endpoint_generation))toast("No se pudo iniciar la impresion");
         }else toast("Selecciona un archivo y espera la conexion");break;
     case DO_TUNING:device_network_snapshot(&s_network);tuning_open();break;
+    case DO_FILAMENT:filament_open();break;
     case DO_SAVER_TEST:start_saver();break;
     case DO_MACROS_BACK:show_view(live_view());break;
     case DO_RESTART:
@@ -1174,7 +1311,22 @@ static void click(lv_event_t *event)
         else if(queue_script("FIRMWARE_RESTART",0))audio_service_play(AUDIO_CLIP_SYSTEM);
         break;
     case DO_SHUTDOWN:modal_open(action,"Apagar equipo anfitrión","¿Apagar el equipo anfitrión?\nEl servidor Moonraker dejará de estar disponible.",true);break;
-    case DO_PAUSE:if(s_printer.raw_state==KLIPPER_PRINTING&&!s_printer.pause_pending)queue_script("PAUSE",0);break;case DO_RESUME:if(s_printer.raw_state==KLIPPER_PAUSED&&!s_printer.pause_pending)queue_script("RESUME",0);break;
+    case DO_PAUSE:
+        if(s_printer.raw_state==KLIPPER_PRINTING&&!s_printer.pause_pending&&!s_printer.pause_request_pending){
+            if(!klipper_client_pause(s_printer.endpoint_generation,s_printer.job_id))toast("No se pudo solicitar la pausa");
+        }break;
+    case DO_RESUME:if(s_printer.raw_state==KLIPPER_PAUSED&&!s_printer.pause_pending)queue_script("RESUME",0);break;
+    case DO_PAUSE_INFO:
+        if(s_printer.raw_state==KLIPPER_PAUSED&&s_printer.available){
+            char message[640];
+            const char *evidence=s_printer.pause_reason_confirmed?"Motivo informado por la integración de Klipper.":
+                s_printer.pause_source==K_PAUSE_SCREEN?"Se confirmó la solicitud desde esta pantalla. El servidor no confirmó la causa de la pausa.":
+                "El servidor no informó quién solicitó esta pausa. Se necesita la integración de motivos para identificar su origen.";
+            snprintf(message,sizeof(message),"%s\n%s\n\n%s%s%s",pause_title(),pause_origin(),evidence,*s_printer.pause_detail?"\n\n":"",s_printer.pause_detail);
+            modal_open(0,"Motivo de la pausa",message,false);
+            s_modal_action=DO_PAUSE_INFO;s_pause_info_job=s_printer.job_id;
+            s_pause_info_source=s_printer.pause_source;s_pause_info_confirmed=s_printer.pause_reason_confirmed;
+        }break;
     case DO_MACRO:if(s_selected_macro[0]!='_'&&*s_selected_macro&&!klipper_client_action(K_ACTION_MACRO,s_selected_macro,s_printer.endpoint_generation))toast("No se pudo ejecutar la macro");break;
     case DO_EXCLUDE:if(*s_selected_object&&!klipper_client_action(K_ACTION_EXCLUDE,s_selected_object,s_printer.endpoint_generation))toast("No se pudo excluir el objeto");break;
     case DO_EDIT_HOTEND:edit_target(false);break;case DO_EDIT_BED:edit_target(true);break;
@@ -1186,11 +1338,6 @@ static void click(lv_event_t *event)
     case DO_HOME_ALL:queue_script("G28",AUDIO_CLIP_MOVEMENT);break;
     case DO_MOTORS_OFF:queue_script("M84",AUDIO_CLIP_MOVEMENT);break;
     case DO_X_MINUS:case DO_X_PLUS:case DO_Y_MINUS:case DO_Y_PLUS:case DO_Z_MINUS:case DO_Z_PLUS:jog(action);break;
-    case DO_EXTRUDE:case DO_RETRACT:{
-        char script[128];
-        int distance=action==DO_EXTRUDE?FILAMENT_STEP_MM:-FILAMENT_STEP_MM;
-        snprintf(script,sizeof(script),"SAVE_GCODE_STATE NAME=JC_PANEL_E\nM83\nG1 E%d F300\nRESTORE_GCODE_STATE NAME=JC_PANEL_E MOVE=0",distance);
-        queue_script(script,AUDIO_CLIP_FILAMENT);break;}
     case DO_DETAILS:s_details_last=false;s_previous=s_view;show_view(PORTAL_DETAILS);break;
     case DO_LAST_JOB:s_details_last=true;s_previous=s_view;show_view(PORTAL_DETAILS);break;
     case DO_RESET_JOB:{
@@ -1402,6 +1549,7 @@ static void update_all(void)
         set_text(s_print_state[i],!ready?"DESCONECTADO":i?"EN PAUSA":"IMPRIMIENDO");
         set_text(s_print_file[i],*s_printer.filename?s_printer.filename:"---");format(s_progress_text[i],ready?"%.0f %%":"-- %%",s_printer.progress);
         update_preview(&s_previews[i],job_thumbnail?&s_thumbnail:NULL,s_printer.metadata_loading);
+        if(i){set_text(s_pause_reason,ready?pause_title():"Motivo no disponible");set_text(s_pause_origin,ready?pause_origin():"Sin conexión con Klipper");}
     }
     if(s_view==PORTAL_TOOLHEAD){
         for(unsigned i=0;i<2;++i){if(ready){format(s_tool_current[i],"%.0f °C",i?s_printer.bed_temperature:s_printer.hotend_temperature);format(s_tool_target[i],"%.0f °C",i?s_printer.bed_target:s_printer.hotend_target);}else{set_text(s_tool_current[i],"-- °C");set_text(s_tool_target[i],"-- °C");}}
@@ -1426,7 +1574,6 @@ static void update_all(void)
         set_text(s_macro_name,*s_selected_macro?s_selected_macro:"Selecciona una macro");
         set_text(s_macros_state,active?(s_printer.state==KLIPPER_PAUSED?"Trabajo en pausa":"Trabajo activo"):"");
         enabled(s_macro_run,ready&&*s_selected_macro);
-        visible(s_macros_tuning,active);
         visible(s_macros_back,active);
     }
     bool selected_excluded=false;for(unsigned i=0;i<s_printer.objects_count;++i)if(!strcmp(s_printer.objects[i].name,s_selected_object))selected_excluded=s_printer.objects[i].excluded;
@@ -1490,6 +1637,11 @@ static void update_all(void)
         format(s_network_text,"IP del panel  %s\nMoonraker   %s:%u",s_network.has_ip?s_network.ip:"Sin IP",*s_network.moonraker_host?s_network.moonraker_host:"sin configurar",s_network.moonraker_port?s_network.moonraker_port:7125);
     }
     tuning_update();
+    enabled(s_filament_entry,filament_available());
+    filament_update();
+    if(s_modal_action==DO_PAUSE_INFO&&(!s_printer.available||s_printer.raw_state!=KLIPPER_PAUSED||
+       s_printer.job_id!=s_pause_info_job||s_printer.pause_source!=s_pause_info_source||
+       s_printer.pause_reason_confirmed!=s_pause_info_confirmed))close_modal();
 }
 static portal_view_t printer_view(void)
 {
@@ -1674,7 +1826,7 @@ void portal_ui_tick(void)
             (unsigned)s_printer.state,s_printer.available,s_printer.socket_connected,s_printer.initial_snapshot,s_printer.endpoint_generation);
         previous_state=s_printer.state;previous_available=s_printer.available;previous_socket=s_printer.socket_connected;
     }
-    if(s_seen_generation!=s_printer.endpoint_generation){close_modal();*s_selected_file=0;*s_selected_macro=0;*s_selected_object=0;*s_last_job_file=0;s_files_count=s_macros_count=s_objects_count=~0U;s_print_pending=s_reset_pending=s_print_uncertain=false;}
+    if(s_seen_generation!=s_printer.endpoint_generation){close_modal();*s_selected_file=0;*s_selected_macro=0;*s_selected_object=0;*s_last_job_file=0;s_files_count=s_macros_count=s_objects_count=~0U;s_print_pending=s_reset_pending=s_print_uncertain=s_filament_pending=false;}
     bool pending_job_finished=s_printer.job_id!=s_print_pending_job&&
         !strcmp(s_printer.filename,s_print_pending_file)&&
         (s_printer.raw_state==KLIPPER_COMPLETE||s_printer.raw_state==KLIPPER_CANCELLED);
@@ -1721,6 +1873,12 @@ void portal_ui_tick(void)
     while(budget--&&klipper_client_pop_result(&result)){
         ESP_LOGI("portal","COMMAND_RESULT id=%"PRIu32" status=%u",result.id,(unsigned)result.status);
         bool print_result=strstr(result.command,"SDCARD_PRINT_FILE")!=NULL;
+        bool filament_result=result.context>=FILAMENT_CONTEXT_BASE&&result.context<=FILAMENT_CONTEXT_BASE+K_FILAMENT_HEAT;
+        if(filament_result&&result.status!=KLIPPER_PENDING&&result.generation==s_filament_pending_generation){
+            s_filament_pending=false;
+            if(result.status==KLIPPER_COMPLETED&&result.generation==s_printer.endpoint_generation)
+                audio_service_play_printer(result.context==FILAMENT_CONTEXT_BASE+K_FILAMENT_HEAT?AUDIO_CLIP_TEMPERATURE:AUDIO_CLIP_FILAMENT);
+        }
         if(print_result&&result.status==KLIPPER_REJECTED)s_print_pending=s_print_uncertain=false;
         if(print_result&&result.status==KLIPPER_UNKNOWN&&s_print_pending)s_print_uncertain=true;
         if(s_modal_action==DO_TUNING&&result.status!=KLIPPER_PENDING){
@@ -1731,7 +1889,7 @@ void portal_ui_tick(void)
         if(strstr(result.command,"SDCARD_RESET_FILE")&&result.status!=KLIPPER_PENDING){s_reset_pending=false;if(result.status==KLIPPER_COMPLETED)show_view(live_view());}
         if(result.status==KLIPPER_REJECTED||result.status==KLIPPER_UNKNOWN){
             inspection_end("command_result");
-            if(s_modal_action==DO_TUNING)close_modal();
+            if(s_modal_action==DO_TUNING||s_modal_action==DO_FILAMENT||s_modal_action==DO_PAUSE_INFO)close_modal();
             if(!s_modal){
                 if(print_result&&result.status==KLIPPER_UNKNOWN){
                     char notice[448];
@@ -1748,6 +1906,7 @@ void portal_ui_tick(void)
         }
         else if(!print_result)toast("Orden en espera");
     }
+    filament_update();
     if(s_inspecting){lv_display_trigger_activity(s_display);}
     else if(portal_saver_active()){
         portal_saver_update(&s_printer);

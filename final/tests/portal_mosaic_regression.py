@@ -17,7 +17,24 @@ DESIGN_DELTAS = (
     ROOT / "tests/fixtures/portal-powerpoint-final.json",
     ROOT / "tests/fixtures/portal-screensaver.json",
     ROOT / "tests/fixtures/portal-powerpoint-v3.json",
+    ROOT / "tests/fixtures/portal-filament-controls.json",
+    ROOT / "tests/fixtures/portal-pause-reasons.json",
+    ROOT / "tests/fixtures/portal-macros-cleanup.json",
+    ROOT / "tests/fixtures/portal-paused-macros.json",
 )
+
+CASES = CASES + [
+    ("filament_idle", 4, ["FILAMENTO"]),
+    ("filament_paused", 3, ["FILAMENTO"]),
+    ("filament_cold", 4, ["@extrudepermission:1:0", "FILAMENTO"]),
+    ("pause_sensor", 3, ["@pausereason:1:1", "@tick"]),
+    ("pause_gcode", 3, ["@pausereason:2:1", "@tick"]),
+    ("pause_web", 3, ["@pausereason:3:1", "@tick"]),
+    ("pause_screen", 3, ["@pausereason:4:1", "@tick"]),
+    ("pause_ai", 3, ["@pausereason:5:1", "@tick"]),
+    ("pause_screen_request", 3, ["@pausereason:4:0", "@tick"]),
+    ("pause_detail", 3, ["@pausereason:5:1", "@tick", "@pointer:1:120:200:20", "@pointer:0:120:200:20"]),
+]
 
 
 def digest(value):
@@ -82,12 +99,12 @@ def main():
     before["view_04"]["thermal_pixels"].pop("416")
     for delta in DESIGN_DELTAS:
         for name, changes in json.loads(delta.read_text(encoding="utf-8"))["cases"].items():
-            before[name].update(changes)
+            before.setdefault(name, {}).update(changes)
     if args.write_design_delta:
         changes = {name: {key: value for key, value in result.items()
                           if before.get(name, {}).get(key) != value}
                    for name, result in results.items()}
-        delta = {"description": "Approved Portal PowerPoint v3 UI revision",
+        delta = {"description": "Intentional Portal UI revision: " + args.write_design_delta.stem,
                  "cases": {name: change for name, change in changes.items() if change}}
         args.write_design_delta.write_text(json.dumps(delta, indent=2) + "\n", encoding="utf-8")
         print(f"Recorded reviewed design delta: {len(delta['cases'])} contexts")

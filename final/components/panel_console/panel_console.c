@@ -30,7 +30,8 @@ enum {
   READ_OBJECTS,
   READ_METADATA,
   TEST_NORMAL,
-  TEST_UNCERTAIN
+  TEST_UNCERTAIN,
+  TEST_PAUSE
 };
 
 static const char *state_name(klipper_state_t state) {
@@ -178,6 +179,8 @@ static void print_status(void) {
          (double)s->hotend_temperature, (double)s->hotend_target,
          (double)s->bed_temperature, (double)s->bed_target, (double)s->progress,
          s->print_duration, s->time_remaining, s->filename);
+  printf("PANEL_PAUSE source=%u confirmed=%u request_pending=%u reason=%s\n",
+         (unsigned)s->pause_source, s->pause_reason_confirmed, s->pause_request_pending, s->pause_reason);
   printf("PANEL_TUNING speed_valid=%u speed=%.2f flow_valid=%u flow=%.2f "
          "fan_valid=%u fan=%.2f\n",
          (unsigned)s->speed_factor_valid, (double)s->speed_percent,
@@ -286,7 +289,7 @@ static void worker(void *arg) {
     ESP_LOGE(TAG, "PANEL_ERROR no memory");
     goto done;
   }
-  if (mode == TEST_NORMAL || mode == TEST_UNCERTAIN) {
+  if (mode == TEST_NORMAL || mode == TEST_UNCERTAIN || mode == TEST_PAUSE) {
     klipper_client_snapshot(s);
     if (!s->available || s->endpoint_generation != net.endpoint_generation ||
         !mock_identity(&net)) {
@@ -296,6 +299,11 @@ static void worker(void *arg) {
     }
     ESP_LOGI(TAG, "PANEL_TEST_MOCK_VERIFIED host=%s port=%u gen=%" PRIu32,
              net.moonraker_host, net.moonraker_port, net.endpoint_generation);
+    if (mode == TEST_PAUSE) {
+      bool accepted = klipper_client_pause(net.endpoint_generation, s->job_id);
+      ESP_LOGI(TAG, "PANEL_TEST_PAUSE accepted=%u job=%" PRIu32, accepted, s->job_id);
+      goto done;
+    }
     if (mode == TEST_UNCERTAIN) {
       // Fixture must have delay_post>=1 + drop_post=true so both calls
       // enter the queue before the first deliberately uncertain response.
@@ -441,6 +449,8 @@ bool panel_console_command(const char *command) {
     mode = TEST_NORMAL;
   else if (strcmp(command, "panel test uncertain") == 0)
     mode = TEST_UNCERTAIN;
+  else if (strcmp(command, "panel test pause") == 0)
+    mode = TEST_PAUSE;
   else
     return false;
   bool expected = false;

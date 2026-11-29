@@ -1,0 +1,13 @@
+{
+  "description": "Intentional Portal UI revision: portal-macros-cleanup",
+  "cases": {
+    "view_06": {
+      "geometry_sha256": "c039e9b73747ec0c4d18a4c0d5a1c7ae4ebf945edd207ab4638929d2d9249075",
+      "widgets": 24
+    },
+    "macro_selected": {
+      "geometry_sha256": "c039e9b73747ec0c4d18a4c0d5a1c7ae4ebf945edd207ab4638929d2d9249075",
+      "widgets": 24
+    }
+  }
+}

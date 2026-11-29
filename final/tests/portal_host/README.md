@@ -37,13 +37,32 @@ to desktop allocation and makes no claim about ESP heap capacity.
 
 ## Regression coverage
 
+Pause diagnostics cover unknown, sensor, G-code, web, screen and AI sources,
+the distinction between a reported cause and an acknowledged screen request,
+detail dialogs and closing those dialogs on resume. The reason tracker and typed
+pause guard have compile-time C++ regressions. `pause_macro_regression.py` checks
+the shipped Jinja templates with Klipper's delimiters/parameter quoting;
+`klipper_pause_extra_regression.py` checks original-handler preservation and
+rejects attributing filament removal during an existing manual pause to runout.
+
+The filament overlay is reachable from idle Control manual and from Paused.
+Cases exercise heating while cold, separate quantity/temperature drafts,
+1–50 mm limits, extrusion/retraction, live permission changes, missing permission,
+repeated touches, pending actions across reopening, rejected/UNKNOWN results,
+and job/endpoint/state/connection changes before a click. The backend guard and
+permission accumulator are also checked by `klipper_filament_regression.cpp`.
+The HTTP/WebSocket simulator publishes `can_extrude` from actual simulated
+temperature; accepting M104 alone does not grant permission.
+
 Print acceptance leaves Files immediately and displays the last real printer
 state while awaiting WebSocket confirmation. Tests cover pending, completed,
 rejected and UNKNOWN responses, stale repeated touches, pause transitions,
 and attempts to enter movement or jog after a print begins externally.
 
-Printing and paused grids open general Ajustes; printing also exposes Ajustes
-de impresión through Macros. The three-row overlay is exercised through its LVGL buttons: opening,
+Printing and paused grids expose print settings through Ajustes. The paused grid
+offers Filamento and Macros; nozzle heating remains inside Filamento. Macros
+contains macro execution and return-to-job navigation, including return to pause.
+The three-row overlay is exercised through its LVGL buttons: opening,
 closing and editing drafts send no commands; each Apply targets only its
 speed, flow or layer-fan control, binds endpoint/job identity and sends once
 while pending. Boundary tests clamp at 10–200%, 50–150% and 0–100%.
@@ -198,7 +217,13 @@ PowerPoint revisions record changes in
 `tests/fixtures/portal-powerpoint-final.json`, `tests/fixtures/portal-screensaver.json`
 and `tests/fixtures/portal-powerpoint-v3.json`. Protected controls and thermal card
 interiors are checked against the resulting reference.
-The contract compares 28 contexts in seven interaction states. `@geometry` includes all hidden/visible
+The contract compares 38 contexts in seven interaction states, including the
+idle, paused and cold filament overlays. The intentional control changes are
+recorded separately in `tests/fixtures/portal-filament-controls.json`; the
+historical reference and thermal-card pixel checks remain intact.
+`tests/fixtures/portal-pause-reasons.json` records the reason card and the
+reported/requested origins plus its detail dialog.
+`@geometry` includes all hidden/visible
 objects, absolute bounds, extended touch rectangles, clickable/scroll/hidden
 flags, font metrics, label text, padding, native borders and image dimensions
 and scales. `@protectedstyles` skips the deliberately restyled icon buttons,

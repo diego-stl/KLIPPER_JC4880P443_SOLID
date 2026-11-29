@@ -17,6 +17,52 @@ discarded before applying flags. With an absent/incompatible macro the 2500 ms
 filter applies. These bounded heuristics cannot distinguish every timelapse
 implementation from a real user pause.
 
+## Pause attribution
+
+The optional `gcode_macro _JC_PAUSE_REASON.event` record supplies an active flag,
+monotonic sequence, exact filename, source, reason and detail in one atomic
+dictionary. Discovery verifies its schema and augments the live subscription
+without delaying readiness or manufacturing a report from the HTTP probe.
+The production `PauseReason::Tracker` binds reports to raw pause transitions,
+rejects reused/older sequences, clears on resume/job/connection changes and can
+restore an explicit active report from a reconnect snapshot. Candidate reports
+and local requests have a 30-second association window.
+
+`klipper_client_pause` binds the typed request to the displayed endpoint/job and
+printing epoch. It revalidates before writing HTTP, suppresses repeated pending
+requests and selects `JC_PAUSE SOURCE=screen REASON=manual` when supported. Legacy
+PAUSE remains compatible. A matching HTTP acknowledgement plus observed pause
+only supports a **screen request**, not a confirmed cause; explicit host reports
+take precedence. Rejected/UNKNOWN responses cannot credit a local origin.
+No console-text/sensor-state/transport heuristic identifies web, G-code or AI.
+See [installation and exact limitations](../../docs/pause-reasons.md).
+
+## Filament preparation
+
+`klipper_client_filament` exposes typed extrude, retract and nozzle target actions
+in standby, complete, cancelled or paused states. Movement is 1–50 mm at 5 mm/s;
+the target range is 0–300 °C (zero turns the nozzle off). Klipper still enforces
+the printer's configured heater and extrusion limits. Heating sends nonblocking
+M104; accepting the target does not mean the nozzle is ready to extrude.
+
+The subscription includes `extruder.can_extrude`. A strict boolean has a separate
+validity flag; missing initial data, malformed fields and lost connections never
+grant motion permission. Unrelated deltas preserve the current permission.
+Movement saves/restores G-code state and uses relative E without moving XYZ.
+
+Every action captures endpoint generation, job identity, raw state and a control
+epoch. Queue admission and the HTTP worker (including immediately before writing
+the body) reject changed contexts. Observed state changes, permission loss,
+reconnects and new jobs invalidate queued work even if a later status returns to
+the same paused state. These are checks against observed status; Klipper's own
+cold-extrusion protection remains the execution-time guard. POSTs are never
+retried after missing acknowledgement.
+
+The UI shares one pending filament action across closing/reopening its overlay.
+It closes on connection/job/state changes and shows UNKNOWN/rejection notices
+before permitting further user actions. Temperature and filament sounds follow
+confirmed command completion, never a button press or queue admission.
+
 ## Print settings
 
 `klipper_client_set_print_tuning` accepts a typed speed, flow or part-fan

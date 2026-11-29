@@ -1,6 +1,8 @@
 #pragma once
 #include "esp_err.h"
 #include "klipper_tuning.h"
+#include "klipper_filament.h"
+#include "klipper_pause.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -43,6 +45,10 @@ typedef struct {
   bool socket_connected, available, initial_snapshot;
   klipper_state_t state, raw_state;
   bool pause_pending;
+  bool pause_request_pending, pause_reason_confirmed;
+  klipper_pause_source_t pause_source;
+  char pause_reason[32], pause_detail[192];
+  bool extrude_permission_valid, can_extrude;
   uint32_t job_id;
   float hotend_temperature, hotend_target, bed_temperature, bed_target,
       progress;
@@ -118,6 +124,13 @@ bool klipper_client_set_print_tuning(klipper_tuning_t control, unsigned percent,
 bool klipper_client_set_print_tuning_with_context(klipper_tuning_t control, unsigned percent,
                                                  uint32_t expected_generation,
                                                  uint32_t expected_job_id, uint32_t context);
+// Extrude/retract 1..50 mm at 5 mm/s, or set the nozzle target (0..300 C).
+// Bound to the observed idle/paused job and connection; checked again before
+// sending. Motion requires Klipper's valid can_extrude permission.
+bool klipper_client_filament(klipper_filament_action_t action, unsigned amount,
+                             uint32_t expected_generation, uint32_t expected_job_id,
+                             uint32_t context);
+bool klipper_client_pause(uint32_t expected_generation, uint32_t expected_job_id);
 
 // All public calls are thread-safe; none calls LVGL or waits for HTTP
 // completion.

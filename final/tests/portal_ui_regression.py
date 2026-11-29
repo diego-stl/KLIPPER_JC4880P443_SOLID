@@ -50,8 +50,8 @@ CASES = [
     ("absolute_positions", 4, ["@expect:110 mm", "@expect:95 mm", "@expect:12.4 mm",
       "@dropdown:1:4", "@expect:12.4 mm", "@homed:3", "@tick", "@expect:--"], None, "CALL gcode"),
     ("jog_x", 4, ["X +", "@commandresult:1", "@tick", "@expectclip:movement:1"], "G1 X10 F6000", None),
-    ("extrude", 3, ["EXTRUIR 50 mm\nde filamento", "@commandresult:1", "@tick", "@expectclip:filament:1"], "M83\nG1 E50 F300\nRESTORE_GCODE_STATE NAME=JC_PANEL_E MOVE=0", None),
-    ("retract", 3, ["RETRAER 50 mm\nde filamento", "@commandresult:1", "@tick", "@expectclip:filament:1"], "M83\nG1 E-50 F300\nRESTORE_GCODE_STATE NAME=JC_PANEL_E MOVE=0", None),
+    ("extrude", 3, ["FILAMENTO", "EXTRUIR", "@commandresult:1", "@tick", "@expectclip:filament:1"], "CALL filament action=0 amount=10 generation=1 job=42", "CALL gcode"),
+    ("retract", 3, ["FILAMENTO", "RETRAER", "@commandresult:1", "@tick", "@expectclip:filament:1"], "CALL filament action=1 amount=10 generation=1 job=42", "CALL gcode"),
     ("emergency_back", 1, ["PARADA DE EMERGENCIA", "VOLVER", "@expectclip:system:0"], None, "CALL emergency"),
     ("emergency_confirm", 1, ["PARADA DE EMERGENCIA", "DETENER IMPRESORA", "@expectclip:system:1"], "CALL emergency", None),
     ("restart_direct_error", 9, ["REINICIAR KLIPPER", "@expectnot:CONFIRMAR", "@expectclip:system:1"], "CALL gcode FIRMWARE_RESTART", None),
@@ -452,17 +452,18 @@ CASES += [
       "Guardar Moonraker", "@netcomplete:ok", "@tick", "@expectnetwork:0",
       "@expectview:8", "@capture:qa_v3_network_from_print"],
      "CALL network_endpoint host=192.168.1.121 port=7125", "CALL gcode"),
-    ("v3_macros_tuning_returns_to_macros", 2,
-     ["MACROS", "@expectview:6", "AJUSTES DE IMPRESIÓN", "@expecttop:AJUSTES DE IMPRESIÓN",
-      "CERRAR", "@expectview:6", "@expectnottop:AJUSTES DE IMPRESIÓN",
+    ("v3_macros_without_print_settings", 2,
+     ["MACROS", "@expectview:6", "@expectnotbutton:AJUSTES DE IMPRESIÓN",
       "VOLVER AL TRABAJO", "@expectview:2"], None, "CALL tuning"),
     ("v3_endpoint_waits_for_fresh_job", 2,
      ["AJUSTES", "@networkgeneration:2", "@tick",
       "@expectbuttondisabled:AJUSTES DE IMPRESIÓN", "@swipe:18:24", "@expectview:1",
       "@expect:DESCONECTADO", "@generation:2", "@state:4", "@tick", "@expectview:3"],
      None, "CALL gcode"),
-    ("v3_paused_no_macros", 3,
-     ["@expectnotbutton:MACROS", "@expect:Toca para ver detalles",
+    ("v3_paused_macros", 3,
+     ["@expectnotbutton:CALENTAR BOQUILLA", "MACROS", "@expectview:6",
+      "@expect:Trabajo en pausa", "@expectnotbutton:AJUSTES DE IMPRESIÓN",
+      "VOLVER AL TRABAJO", "@expectview:3", "@expect:Toca para ver detalles",
       "@expect:Sin vista previa", "@thumbnail:300", "@tick",
       "@expectnot:Sin vista previa", "@expect:Toca para ver detalles",
       "AJUSTES", "@expectview:8", "AJUSTES DE IMPRESIÓN", "CERRAR",
@@ -499,6 +500,43 @@ CASES += [
 ]
 
 
+CASES += [
+    ("filament_idle_entry", 1, ["Control manual", "FILAMENTO", "@expecttop:FILAMENTO", "@expectlayout", "@capture:qa_filament_idle", "CERRAR", "@expectview:4"], None, "CALL filament"),
+    ("filament_paused_entry", 3, ["FILAMENTO", "@expecttop:FILAMENTO", "@expectlayout", "@capture:qa_filament_paused", "CERRAR", "@expectview:3"], None, "CALL filament"),
+    ("filament_cold_blocks_motion", 4, ["@extrudepermission:1:0", "@tick", "FILAMENTO", "@expectdisabled:EXTRUIR", "@expectdisabled:RETRAER", "@forceclick:EXTRUIR", "@forceclick:RETRAER", "@expect:Boquilla fría: calienta antes de extruir o retraer.", "@expectlayout", "@capture:qa_filament_cold"], None, "CALL filament"),
+    ("filament_missing_permission", 3, ["@extrudepermission:0:1", "FILAMENTO", "@expectdisabled:EXTRUIR", "@forceclick:EXTRUIR", "@expect:Sin permiso de extrusión: esperando datos de Klipper."], None, "CALL filament"),
+    ("filament_heat_cold", 4, ["@extrudepermission:1:0", "FILAMENTO", "@filamentclick:1", "CALENTAR BOQUILLA", "@commandresult:1", "@tick", "@expectclip:temperature:1", "@expectdisabled:EXTRUIR"], "CALL filament action=2 amount=215 generation=1 job=42", "CALL gcode"),
+    ("filament_heat_then_extrude", 4, ["@extrudepermission:1:0", "FILAMENTO", "CALENTAR BOQUILLA", "@commandresult:1", "@tick", "@extrudepermission:1:1", "@tick", "EXTRUIR"], "CALL filament action=0 amount=10 generation=1 job=42", "CALL gcode"),
+    ("filament_nozzle_off", 3, ["FILAMENTO", "APAGAR BOQUILLA"], "CALL filament action=2 amount=0 generation=1 job=42", "CALL gcode"),
+    ("filament_idle_adjusted_amount", 4, ["FILAMENTO", "@filamentclick:5", "@filamentclick:5", "EXTRUIR", "@forceclick:EXTRUIR", "@expectfilamentcalls:1", "@commandresult:1", "@tick", "CERRAR"], "CALL filament action=0 amount=12 generation=1 job=42", "CALL gcode"),
+    ("filament_pending_survives_reopen", 3, ["FILAMENTO", "EXTRUIR", "CERRAR", "FILAMENTO", "@expectdisabled:EXTRUIR", "@forceclick:RETRAER", "@expectfilamentcalls:1", "@commandresult:1", "@tick", "RETRAER", "@expectfilamentcalls:2"], None, "CALL gcode"),
+    ("filament_quantity_min", 4, ["FILAMENTO"] + ["@filamentclick:4"] * 15 + ["RETRAER"], "CALL filament action=1 amount=1 generation=1 job=42", "CALL gcode"),
+    ("filament_quantity_max", 3, ["FILAMENTO"] + ["@filamentclick:5"] * 55 + ["EXTRUIR"], "CALL filament action=0 amount=50 generation=1 job=42", "CALL gcode"),
+    ("filament_print_started_before_click", 4, ["FILAMENTO", "@state:3", "@forceclick:EXTRUIR", "@expectnottop:FILAMENTO"], None, "CALL filament"),
+    ("filament_state_change_closes", 3, ["FILAMENTO", "@state:3", "@tick", "@expectnottop:FILAMENTO"], None, "CALL filament"),
+    ("filament_endpoint_before_click", 3, ["FILAMENTO", "@generation:2", "@forceclick:RETRAER", "@expectnottop:FILAMENTO"], None, "CALL filament"),
+    ("filament_job_before_click", 3, ["FILAMENTO", "@jobid:43", "@forceclick:EXTRUIR", "@expectnottop:FILAMENTO"], None, "CALL filament"),
+    ("filament_offline_before_click", 3, ["FILAMENTO", "@network:offline", "@forceclick:EXTRUIR", "@expectnottop:FILAMENTO"], None, "CALL filament"),
+    ("filament_cools_before_click", 3, ["FILAMENTO", "@extrudepermission:1:0", "@forceclick:RETRAER", "@expectdisabled:EXTRUIR", "@expectdisabled:RETRAER"], None, "CALL filament"),
+    ("filament_unknown_result", 3, ["FILAMENTO", "EXTRUIR", "@commandresult:3", "@tick", "@expectnottop:FILAMENTO", "@expect:RESULTADO INCIERTO", "@expectclip:filament:0"], "CALL filament action=0", "CALL gcode"),
+    ("inspection_filament_blocked", 3, ["@screen:screen show paused", "@tick", "@forceclick:FILAMENTO", "@expectnottop:FILAMENTO"], None, "CALL filament"),
+]
+
+
+CASES += [
+    ("pause_reason_unknown", 3, ["@expect:Motivo no informado", "@expect:Origen no identificado", "@expectlayout", "@capture:qa_pause_unknown"], None, "CALL gcode"),
+    ("pause_reason_sensor", 3, ["@pausereason:1:1", "@tick", "@expect:Falta de filamento", "@expect:Origen: Sensor de filamento", "@expectlayout", "@capture:qa_pause_sensor"], None, "CALL gcode"),
+    ("pause_reason_gcode", 3, ["@pausereason:2:1", "@tick", "@expect:Orden del G-code", "@expect:Origen: G-code", "@capture:qa_pause_gcode"], None, "CALL gcode"),
+    ("pause_reason_web", 3, ["@pausereason:3:1", "@tick", "@expect:Orden desde la web", "@expect:Origen: Web", "@capture:qa_pause_web"], None, "CALL gcode"),
+    ("pause_reason_screen", 3, ["@pausereason:4:1", "@tick", "@expect:Orden desde la pantalla", "@expect:Origen: Pantalla", "@capture:qa_pause_screen"], None, "CALL gcode"),
+    ("pause_reason_ai", 3, ["@pausereason:5:1", "@tick", "@expect:Orden de una IA", "@expect:Origen: IA", "@capture:qa_pause_ai"], None, "CALL gcode"),
+    ("pause_reason_screen_request_only", 3, ["@pausereason:4:0", "@tick", "@expect:Pausa solicitada", "@expect:Solicitud desde pantalla", "@expectnot:Orden desde la pantalla"], None, "CALL gcode"),
+    ("pause_reason_detail", 3, ["@pausereason:5:1", "@pausedetail:Posible fallo detectado por el servicio IA", "@tick", "@pointer:1:120:200:20", "@pointer:0:120:200:20", "@expecttop:Motivo de la pausa", "@expect:Orden de una IA\nOrigen: IA\n\nMotivo informado por la integración de Klipper.\n\nPosible fallo detectado por el servicio IA", "@expectlayout", "@capture:qa_pause_detail", "CERRAR AVISO", "@expectnottop:Motivo de la pausa"], None, "CALL gcode"),
+    ("pause_reason_request_detail", 3, ["@pausereason:4:0", "@tick", "@pointer:1:120:200:20", "@pointer:0:120:200:20", "@expecttop:Motivo de la pausa", "@expect:Pausa solicitada\nSolicitud desde pantalla\n\nSe confirmó la solicitud desde esta pantalla. El servidor no confirmó la causa de la pausa."], None, "CALL gcode"),
+    ("pause_reason_detail_closes_on_resume", 3, ["@pausereason:3:1", "@tick", "@pointer:1:120:200:20", "@pointer:0:120:200:20", "@expecttop:Motivo de la pausa", "@state:3", "@tick", "@expectnottop:Motivo de la pausa"], None, "CALL gcode"),
+]
+
+
 def main():
     fingerprints = json.loads((OUT / "build_sources.json").read_text())
     if any(hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != digest for name, digest in fingerprints.items()):
@@ -517,10 +555,10 @@ def main():
         (logs / (name + ".log")).write_text(run.stdout + run.stderr, encoding="utf-8")
         activity = run.stdout.split("ACTION_BEGIN\n", 1)[-1]
         success = run.returncode == 0 and (required is None or required in activity) and (forbidden is None or forbidden not in activity)
-        if name.startswith("voices_") and re.search(r"^CALL (?:gcode|print|macro|exclude|emergency|shutdown|reset_job|network_[a-z]+)\b", activity, re.M):
+        if name.startswith("voices_") and re.search(r"^CALL (?:gcode|filament|print|macro|exclude|emergency|shutdown|reset_job|network_[a-z]+)\b", activity, re.M):
             success = False
         if name.startswith("inspection_") and name != "inspection_resume_controls" and re.search(
-                r"^CALL (?:gcode|print|macro|exclude|emergency|shutdown|reset_job|network_[a-z]+|settings(?:_submit|_persist)?|audio_enabled|audio_volume)\b", activity, re.M):
+                r"^CALL (?:gcode|filament|print|macro|exclude|emergency|shutdown|reset_job|network_[a-z]+|settings(?:_submit|_persist)?|audio_enabled|audio_volume)\b", activity, re.M):
             success = False
         summary = re.search(r"SUMMARY .*clicks=(\d+)", activity)
         result = {"name": name, "passed": success, "events": int(summary[1]) if summary else 0,

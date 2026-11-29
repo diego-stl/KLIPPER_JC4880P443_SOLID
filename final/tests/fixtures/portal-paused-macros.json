@@ -1,0 +1,32 @@
+{
+  "description": "Intentional Portal UI revision: portal-paused-macros",
+  "cases": {
+    "view_03": {
+      "geometry_sha256": "7739ef61f84a350afbc57851f6d6e0757d654da400d774ce7e90522fe5eee2a8"
+    },
+    "filament_paused": {
+      "geometry_sha256": "e8572aea680d2743104a38b97a1e467d3c4bd3a955ad744900f823b4502828aa"
+    },
+    "pause_sensor": {
+      "geometry_sha256": "8f3ee197415d4f7958fff7c793baaebc718ba3fdff6790e85fcfdb9d8528e622"
+    },
+    "pause_gcode": {
+      "geometry_sha256": "4a91dea776e61e45a9af3c8264ec735fb24cb384e13aabc35def29178110547e"
+    },
+    "pause_web": {
+      "geometry_sha256": "735f2a0bc3cbe16730c53eb16bdc70cf8bc4a0d79e9f38eae9db4dfedd596284"
+    },
+    "pause_screen": {
+      "geometry_sha256": "f1e2495b905be12cc7b087d725d246fcc229891582e482fedfe7e769e7703359"
+    },
+    "pause_ai": {
+      "geometry_sha256": "1221c139783a90b0d0aff5744338d415289d95c418e46d95a06daf7dbb3fba37"
+    },
+    "pause_screen_request": {
+      "geometry_sha256": "12ce227d438ceebe3b7579e34e81b5678fe9fd1c9493b7cabda23eba16df4328"
+    },
+    "pause_detail": {
+      "geometry_sha256": "14430e97197b8d09bfb0e45062dac6a2c46a185714f78aa4cba45a7f2a156a23"
+    }
+  }
+}

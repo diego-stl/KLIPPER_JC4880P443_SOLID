@@ -32,6 +32,7 @@ static device_network_settings_snapshot_t network_settings;
 static char pending_host[64],pending_port[8];
 static unsigned print_calls,reset_calls;
 static unsigned tuning_calls[3],tuning_last[3];
+static unsigned filament_calls;
 static bool print_reject;
 static int print_result_pending=-1;
 static lv_obj_t *saved_button;
@@ -160,6 +161,19 @@ bool klipper_client_send_gcode_at(const char *script,uint32_t expected_generatio
     return true;
 }
 bool klipper_client_send_gcode(const char *script) { return record("gcode", script); }
+bool klipper_client_pause(uint32_t generation,uint32_t job) {
+    if(generation!=network.endpoint_generation||job!=snapshot.job_id||snapshot.raw_state!=KLIPPER_PRINTING||snapshot.pause_request_pending)return false;
+    snapshot.pause_request_pending=true;snapshot.revision++;
+    return klipper_client_send_gcode_at("PAUSE SOURCE=screen REASON=manual",generation,0);
+}
+bool klipper_client_filament(klipper_filament_action_t action,unsigned amount,uint32_t generation,uint32_t job,uint32_t context) {
+    filament_calls++;backend_calls++;printf("CALL filament action=%u amount=%u generation=%u job=%u\n",action,amount,generation,job);
+    if(generation!=network.endpoint_generation||job!=snapshot.job_id||!snapshot.available||
+       snapshot.raw_state==KLIPPER_PRINTING||snapshot.raw_state==KLIPPER_ERROR||
+       ((action==K_FILAMENT_EXTRUDE||action==K_FILAMENT_RETRACT)&&(!snapshot.extrude_permission_valid||!snapshot.can_extrude)))return false;
+    feedback_result=(klipper_command_result_t){.id=105,.generation=generation,.context=context};
+    snprintf(feedback_result.command,sizeof(feedback_result.command),"FILAMENT");return true;
+}
 bool klipper_client_emergency_stop(void) { return record("emergency", ""); }
 bool klipper_client_shutdown_host(void) { return record("shutdown", ""); }
 bool klipper_client_print_file(const char *name) { return record("print", name); }
@@ -198,6 +212,7 @@ static void mock_view(unsigned view) {
     snapshot.state = view==2 ? KLIPPER_PRINTING : view==3 ? KLIPPER_PAUSED : view==9 ? KLIPPER_ERROR : KLIPPER_STANDBY;
     snapshot.raw_state=snapshot.state;snapshot.job_id=42;
     snapshot.speed_factor_valid=snapshot.flow_factor_valid=snapshot.fan_speed_valid=true;
+    snapshot.extrude_permission_valid=snapshot.can_extrude=true;
     snapshot.speed_percent=100;snapshot.flow_percent=100;snapshot.fan_percent=50;
     snapshot.hotend_temperature=207.4f; snapshot.hotend_target=210; snapshot.bed_temperature=59.8f; snapshot.bed_target=60;
     snapshot.progress=63.0f; snapshot.print_duration=6240; snapshot.time_remaining=3540;
@@ -322,10 +337,10 @@ static bool button_artwork(const char *caption,const char *semantic,unsigned siz
 static bool grid_artwork(void) {
     static const char *captions[3][6]={{"IMPRIMIR","Control manual","ÚLTIMO TRABAJO","AJUSTES","MACROS","PARADA DE EMERGENCIA"},
         {"PAUSAR","CANCELAR IMPRESIÓN","MACROS","EXCLUIR OBJETOS","AJUSTES","PARADA DE EMERGENCIA"},
-        {"REANUDAR","CANCELAR IMPRESIÓN","EXTRUIR 50 mm\nde filamento","RETRAER 50 mm\nde filamento","AJUSTES","PARADA DE EMERGENCIA"}};
+        {"REANUDAR","CANCELAR IMPRESIÓN","FILAMENTO","MACROS","AJUSTES","PARADA DE EMERGENCIA"}};
     static const unsigned sizes[3][6]={{75,61,56,62,56,70},{56,56,56,56,62,70},{56,56,56,56,62,70}};
     static const char *semantics[3][6]={{"print","move","last_job","settings","macro","stop"},
-        {"pause","cancel","macro","exclude","settings","stop"},{"play","cancel","extrude","retract","settings","stop"}};
+        {"pause","cancel","macro","exclude","settings","stop"},{"play","cancel","extrude","macro","settings","stop"}};
     unsigned mode=find_label(lv_screen_active(),"PAUSAR")?1:find_label(lv_screen_active(),"REANUDAR")?2:0;
     bool pass=true;for(unsigned i=0;i<6;i++)if(!button_artwork(captions[mode][i],semantics[mode][i],sizes[mode][i]))pass=false;
     printf("EXPECT_GRID_ARTWORK six visible semantic icons %s\n",pass?"PASS":"FAIL");return pass;
@@ -521,7 +536,7 @@ static bool surface_contract(lv_obj_t *obj,unsigned *panels,bool startup) {
             (w==736&&h==92);
         bool warning=w==520&&h==340&&image_for_source(obj,&portal_core_warning);
         unsigned expected=startup?(w==376?0xf7c768:0xeeae2e):w==800&&h==480?0xd9d9d9:w==306&&h==210?0x081418:
-            w==296&&h==134?0x202429:warning||(w==263&&h==117)?0xe9eef1:medium?0x7f7f7f:status?0x344550:0xeeeeee;
+            w==296&&h==134?0x202429:warning||(w==263&&h==117)?0xe9eef1:medium?0x7f7f7f:status||(w==350&&h==105)?0x344550:0xeeeeee;
         unsigned actual=lv_color_to_u32(lv_obj_get_style_bg_color(obj,0))&0xffffff;
         if(actual!=expected||lv_obj_get_style_bg_grad_dir(obj,0)!=LV_GRAD_DIR_NONE||lv_obj_get_style_shadow_width(obj,0)){
             printf("SURFACE_FAIL %dx%d color=%06x expected=%06x\n",w,h,actual,expected);return false;
@@ -690,6 +705,35 @@ static bool action(const char *text) {
     if(!strcmp(text,"@clicksaved")){
         if(!saved_button||!lv_obj_is_valid(saved_button))return false;events_sent++;
         printf("STALE_BUTTON_CLICK\n");lv_obj_send_event(saved_button,LV_EVENT_CLICKED,NULL);return true;
+    }
+    if(sscanf(text,"@expectfilamentcalls:%u",&value)==1){
+        bool pass=value==filament_calls;printf("EXPECT_FILAMENT_CALLS %u %s\n",filament_calls,pass?"PASS":"FAIL");return pass;
+    }
+    if(sscanf(text,"@pausereason:%u:%u",&index,&value)==2){
+        snapshot.pause_source=(klipper_pause_source_t)index;snapshot.pause_reason_confirmed=value!=0;
+        strcpy(snapshot.pause_reason,index==K_PAUSE_FILAMENT_SENSOR?"filament_runout":"manual");
+        snapshot.revision++;return true;
+    }
+    if(!strncmp(text,"@pausedetail:",13)){
+        snprintf(snapshot.pause_detail,sizeof(snapshot.pause_detail),"%s",text+13);snapshot.revision++;return true;
+    }
+    if(sscanf(text,"@extrudepermission:%u:%u",&index,&value)==2){
+        snapshot.extrude_permission_valid=index!=0;snapshot.can_extrude=value!=0;snapshot.revision++;return true;
+    }
+    if(!strncmp(text,"@filamentclick:",15)){
+        if(sscanf(text+15,"%u",&index)!=1||index>=9)return false;
+        lv_obj_t *heading=plain_label(lv_layer_top(),"FILAMENTO");
+        if(!heading)return false;lv_obj_t *panel=lv_obj_get_parent(heading);
+        // Buttons are traversed in creation order: temperature -, +, heat, off,
+        // amount -, +, extrude, retract, close.
+        unsigned child=index;lv_obj_t *button=find_type(panel,&lv_button_class,&child);
+        if(!button)return false;events_sent++;lv_obj_send_event(button,LV_EVENT_CLICKED,NULL);return true;
+    }
+    if(!strncmp(text,"@expectdisabled:",16)){
+        lv_obj_t *button=find_label(lv_layer_top(),text+16);
+        while(button&&!lv_obj_check_type(button,&lv_button_class))button=lv_obj_get_parent(button);
+        bool pass=button&&lv_obj_has_state(button,LV_STATE_DISABLED);
+        printf("EXPECT_DISABLED %s %s\n",text+16,pass?"PASS":"FAIL");return pass;
     }
     if(!strncmp(text,"@tuningclick:",13)||!strncmp(text,"@tuningforce:",13)){
         char operation[16];if(sscanf(text+13,"%u:%15s",&index,operation)!=2)return false;

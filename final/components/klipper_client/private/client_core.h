@@ -64,6 +64,10 @@ struct Command {
   int tuning_control{-1};
   std::string tuning_state{};
   uint32_t context{};
+  int filament_control{-1};
+  uint32_t filament_job{}, filament_epoch{};
+  std::string filament_state{};
+  uint32_t panel_pause_job{}, panel_pause_epoch{};
 };
 struct HttpResponse {
   int code{-1};
@@ -80,6 +84,7 @@ public:
   std::mutex mutex;
   MoonrakerStatus<std::string> status;
   PauseFilter<std::string> pause;
+  PauseReason::Tracker<std::string> pause_reason;
   uint32_t job_id{}, last_job_revision{};
   std::string job_filename;
   uint32_t job_duration{};
@@ -106,7 +111,9 @@ public:
                bool priority = false,
                uint32_t expected_generation = UINT32_MAX,
                uint32_t reset_job = 0, int tuning_control = -1,
-               uint32_t tuning_job = 0, uint32_t context = 0);
+               uint32_t tuning_job = 0, uint32_t context = 0,
+               int filament_control = -1, uint32_t filament_job = 0,
+               uint32_t panel_pause_job = 0);
   void request(unsigned kind, const std::string &filename = {});
   bool pop(Result &result);
   void sync_endpoint(const device_network_snapshot_t &);
@@ -117,6 +124,8 @@ private:
   std::deque<Command> commands, priorities;
   uint32_t next_command{}, metadata_request{};
   uint32_t tuning_epoch{};
+  uint32_t filament_epoch{};
+  uint32_t pause_epoch{};
   std::string requested_file;
   unsigned requests{};
   std::string job_metadata_file;
@@ -124,6 +133,8 @@ private:
   std::recursive_mutex protocol;
   std::atomic<uint32_t> ws_generation{0};
   bool timelapse_supported{}, timelapse_taking{}, timelapse_paused{};
+  bool pause_reason_supported{};
+  std::atomic<bool> pause_command_supported{false};
   esp_websocket_client_handle_t ws{};
   uint32_t rpc_next{}, server_id{}, printer_id{}, subscribe_id{}, timelapse_id{};
   uint32_t state_rpc_revision{};
@@ -143,9 +154,11 @@ private:
                     const std::string *body, size_t limit, unsigned timeout,
                     uint32_t reset_job = 0, uint32_t metadata_id = 0,
                     bool background_metadata = false,
-                    const Command *tuning = nullptr);
+                    const Command *guarded = nullptr);
   bool tuning_current(const Command &) const;
-  void invalidate_tuning(); // Caller owns mutex.
+  bool filament_current(const Command &) const;
+  bool panel_pause_current(const Command &) const;
+  void invalidate_live_controls(); // Caller owns mutex; clear permissions and readings.
   void command_worker(bool priority);
   void query_worker();
   void ws_worker();
@@ -156,7 +169,7 @@ private:
   void message(const std::string &);
   bool apply(cJSON *, double, bool);
   void subscribe(bool augment_timelapse = false);
-  void discover_timelapse(const device_network_snapshot_t &);
+  void discover_optional(const device_network_snapshot_t &);
   void fetch_files(const device_network_snapshot_t &);
   void fetch_macros(const device_network_snapshot_t &);
   void fetch_objects(const device_network_snapshot_t &);

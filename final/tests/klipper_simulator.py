@@ -71,7 +71,7 @@ class Fixture:
         with self.lock:
             o = self.options.copy()
             klippy = self.klippy_status()
-        result = dict(extruder=dict(temperature=205, target=210), heater_bed=dict(temperature=58, target=60),
+        result = dict(extruder=dict(temperature=205, target=210, can_extrude=True), heater_bed=dict(temperature=58, target=60),
                     print_stats=dict(filename=o['filename'], state=o['job_state'], print_duration=o['print_duration']),
                     virtual_sdcard=dict(progress=o['progress']),
                     webhooks=klippy,
@@ -80,7 +80,9 @@ class Fixture:
         if o['timelapse']:
             result['gcode_macro TIMELAPSE_TAKE_FRAME'] = dict(is_paused=o['timelapse_paused'], takingframe=o['takingframe'])
         if self.simulation:
-            result['extruder'] = dict(temperature=o['extruder_temperature'], target=o['extruder_target'])
+            result['gcode_macro _JC_PAUSE_REASON'] = dict(event=o['pause_event'].copy())
+            result['extruder'] = dict(temperature=o['extruder_temperature'], target=o['extruder_target'],
+                                     can_extrude=o['extruder_temperature'] >= 170)
             result['heater_bed'] = dict(temperature=o['bed_temperature'], target=o['bed_target'])
             result['gcode_move'] = dict(speed_factor=o['speed_factor'], extrude_factor=o['extrude_factor'])
             result['fan'] = dict(speed=o['fan_speed'])
@@ -151,6 +153,10 @@ class Fixture:
                 previous = self.options['state']
                 if path == '/printer/gcode/script':
                     self.simulation.gcode(body.get('script', ''))
+                elif path == '/printer/print/pause':
+                    self.simulation.action('pause', dict(source='web', reason='manual'))
+                elif path == '/printer/print/resume':
+                    self.simulation.action('resume', {})
                 else:
                     self.simulation.action('emergency' if path == '/printer/emergency_stop' else 'shutdown', {})
                 changes = dict(state=self.options['state']) if self.options['state'] != previous else {}
@@ -223,7 +229,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.fixture.simulation:
                 return self.reply(dict(result=dict(objects=optional + ['extruder', 'heater_bed', 'print_stats',
                     'virtual_sdcard', 'webhooks', 'toolhead', 'gcode_move', 'fan', 'exclude_object'] +
-                    ['gcode_macro PAUSE', 'gcode_macro RESUME', 'gcode_macro CANCEL_PRINT', 'gcode_macro TEST_1'])))
+                    ['gcode_macro PAUSE', 'gcode_macro RESUME', 'gcode_macro CANCEL_PRINT', 'gcode_macro TEST_1',
+                     'gcode_macro _JC_PAUSE_REASON', 'gcode_macro JC_PAUSE'])))
             return self.reply(dict(result=dict(objects=optional + ['extruder', 'heater_bed', 'exclude_object'] + [f'gcode_macro _HELPER_{i}' for i in range(25)] + [f'gcode_macro TEST_{i}' for i in range(25)])))
         if self.path.startswith('/server/files/metadata'):
             if self.fixture.simulation:
@@ -321,7 +328,8 @@ class Handler(BaseHTTPRequestHandler):
             self.fixture.requests.append(dict(path=self.path, body=body, at=time.monotonic(),
                                               source='screen', received_at=datetime.now(timezone.utc).isoformat()))
             options = self.fixture.options.copy()
-        if self.path not in ('/printer/gcode/script', '/printer/emergency_stop', '/machine/shutdown'):
+        if self.path not in ('/printer/gcode/script', '/printer/emergency_stop', '/machine/shutdown',
+                             '/printer/print/pause', '/printer/print/resume'):
             return self.reply(dict(error=dict(message='Unknown POST endpoint')), 404)
         # Log first: a dropped response simulates a request which may already have executed.
         time.sleep(max(0, float(options['delay_post'])))

@@ -37,6 +37,41 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(self.options['job_state'], 'complete')
         self.assertAlmostEqual(self.options['print_duration'], 60)
 
+    def test_all_pause_sources_and_lifecycle(self):
+        self.model.action('start', {})
+        sequence = 0
+        for source in ('sensor', 'gcode', 'web', 'screen', 'ai', 'unknown'):
+            self.model.action('pause', dict(source=source, reason='manual', detail='Reported cause'))
+            event = self.fixture.status()['gcode_macro _JC_PAUSE_REASON']['event']
+            self.assertTrue(event['active'])
+            self.assertEqual(event['source'], source)
+            self.assertEqual(event['filename'], self.options['filename'])
+            self.assertGreater(event['sequence'], sequence)
+            sequence = event['sequence']
+            self.model.action('resume', {})
+            self.assertFalse(self.fixture.status()['gcode_macro _JC_PAUSE_REASON']['event']['active'])
+        self.model.gcode('M600')
+        event = self.fixture.status()['gcode_macro _JC_PAUSE_REASON']['event']
+        self.assertEqual((event['source'], event['reason']), ('gcode', 'filament_change'))
+        self.model.action('cancel', {})
+        self.assertFalse(self.options['pause_event']['active'])
+
+    def test_bare_pause_unknown_and_tagged_screen(self):
+        self.model.action('start', {})
+        self.model.gcode('PAUSE')
+        self.assertEqual(self.options['pause_event']['source'], 'unknown')
+        self.model.gcode('RESUME\nJC_PAUSE SOURCE=screen REASON=manual')
+        self.assertEqual(self.options['pause_event']['source'], 'screen')
+        sequence = self.options['pause_event']['sequence']
+        self.model.gcode('JC_PAUSE SOURCE=web')
+        self.assertEqual(self.options['pause_event']['sequence'], sequence)
+
+    def test_invalid_pause_does_not_mutate_state(self):
+        self.model.action('start', {})
+        with self.assertRaises(ValueError):
+            self.model.action('pause', dict(source='not-a-source'))
+        self.assertEqual(self.options['job_state'], 'printing')
+
     def test_three_colors_require_two_manual_resumes(self):
         self.model.action('start', dict(filename=FILES[1]['path']))
         for color in range(2):
@@ -77,6 +112,17 @@ class ModelTests(unittest.TestCase):
         self.model.gcode('M104 S0\nM140 S0\nM107\nM84')
         self.assertEqual(self.options['extruder_target'], 0)
         self.assertEqual(self.options['homed_axes'], '')
+
+    def test_extrusion_permission_tracks_actual_heat(self):
+        self.assertFalse(self.fixture.status()['extruder']['can_extrude'])
+        self.model.gcode('M104 S210')
+        self.assertFalse(self.fixture.status()['extruder']['can_extrude'])
+        self.model.advance(25)
+        self.assertTrue(self.fixture.status()['extruder']['can_extrude'])
+        self.model.gcode('M104 S0')
+        self.assertTrue(self.fixture.status()['extruder']['can_extrude'])
+        self.model.advance(30)
+        self.assertFalse(self.fixture.status()['extruder']['can_extrude'])
 
     def test_manual_mode_and_speed_affect_clock(self):
         self.model.action('start', {})
@@ -152,6 +198,19 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(struct.unpack('!II', image[16:24]), (thumbnail['width'], thumbnail['height']))
             with self.http.open(self.base + '/server/files/gcodes/' + entry['path']) as response:
                 self.assertIn(b'ARCHIVO VIRTUAL', response.read())
+
+    def test_web_pause_and_tagged_macro_protocol(self):
+        self.api('/__test/action', dict(action='start'))
+        self.api('/printer/print/pause', {})
+        event = self.api('/printer/objects/query?gcode_macro%20_JC_PAUSE_REASON=event')['result']['status']['gcode_macro _JC_PAUSE_REASON']['event']
+        self.assertEqual(event['source'], 'web')
+        self.api('/printer/print/resume', {})
+        self.api('/printer/gcode/script', dict(script='JC_PAUSE SOURCE=ai REASON=ai_detection DETAIL="Posible fallo"'))
+        event = self.api('/printer/objects/query?gcode_macro%20_JC_PAUSE_REASON=event')['result']['status']['gcode_macro _JC_PAUSE_REASON']['event']
+        self.assertEqual((event['source'], event['reason'], event['detail']), ('ai', 'ai_detection', 'Posible fallo'))
+        objects = self.api('/printer/objects/list')['result']['objects']
+        self.assertIn('gcode_macro _JC_PAUSE_REASON', objects)
+        self.assertIn('gcode_macro JC_PAUSE', objects)
 
     def test_screen_commands_publish_websocket_states(self):
         with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=3) as sock:

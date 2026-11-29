@@ -2,6 +2,8 @@
 #include <stdint.h>
 #include <float.h>
 #include "PrintTuning.h"
+#include "FilamentControl.h"
+#include "PauseReason.h"
 
 // El servidor envia deltas: un campo ausente conserva su valor; cero es un dato.
 template <typename T> struct StatusField {
@@ -14,6 +16,8 @@ template <typename Text> struct MoonrakerStatusDelta {
     StatusField<uint32_t> printDuration;
     StatusField<Text> filename, printState, klippyState, stateMessage;
     PrintTuning::Field speedPercent, flowPercent, fanPercent;
+    FilamentControl::Permission extrudePermission;
+    PauseReason::Field<Text> pauseReport;
 };
 
 template <typename Text> struct KlippyStatus {
@@ -56,6 +60,7 @@ template <typename Text> struct MoonrakerStatus {
     float hotendTemp = 0, hotendTarget = 0, bedTemp = 0, bedTarget = 0;
     float progress = 0; // fraccion 0..1 en Moonraker
     bool speedFactorValid = false, flowFactorValid = false, fanSpeedValid = false;
+    bool extrudePermissionValid = false, canExtrude = false;
     float speedPercent = 0, flowPercent = 0, fanPercent = 0;
     uint32_t printDuration = 0, timeRemaining = 0;
     Text filename{}, jobState = "standby";
@@ -74,6 +79,10 @@ template <typename Text> struct MoonrakerStatus {
         assign(hotendTarget, delta.hotendTarget);
         assign(bedTemp, delta.bedTemp);
         assign(bedTarget, delta.bedTarget);
+        if (delta.extrudePermission.present) {
+            extrudePermissionValid = delta.extrudePermission.valid;
+            canExtrude = extrudePermissionValid && delta.extrudePermission.allowed;
+        }
         const auto tuning = [](bool &valid, float &value, const PrintTuning::Field &field) {
             if (field.present) { valid = field.valid; value = field.valid ? field.percent : 0; }
         };

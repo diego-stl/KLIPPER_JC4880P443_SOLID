@@ -61,7 +61,8 @@ class Simulation:
                        speed_factor=1, extrude_factor=1, fan_speed=0, homed_axes='',
                        position=[0, 0, 0, 0], state_message='', excluded_objects=[],
                        color_index=0, color_changes_done=0, color_change_pending=False,
-                       pause_reason='', last_macro='')
+                       pause_reason='', last_macro='', pause_event=dict(active=False, sequence=0,
+                           source='unknown', filename='', reason='', detail=''))
         self.absolute = True
         self.extruder_absolute = True
         self.saved_modes = {}
@@ -73,6 +74,21 @@ class Simulation:
                     pause_reason=o['pause_reason'], color_index=o['color_index'],
                     color_changes_done=o['color_changes_done'], color_change_pending=o['color_change_pending'],
                     colors=entry['colors'] if entry else [], last_macro=o['last_macro'])
+
+    def clear_pause_report(self):
+        event = self.options['pause_event']
+        self.options['pause_event'] = dict(active=False, sequence=event['sequence'],
+                                          source='unknown', filename='', reason='', detail='')
+
+    def report_pause(self, source, reason='manual', detail=''):
+        if source not in ('unknown', 'sensor', 'gcode', 'web', 'screen', 'ai'):
+            raise ValueError('Origen de pausa desconocido')
+        if not isinstance(reason, str) or len(reason.encode()) > 31 or not isinstance(detail, str) or len(detail.encode()) > 191:
+            raise ValueError('Motivo de pausa invalido')
+        if self.options['job_state'] != 'paused' or not self.options['filename']:
+            return
+        self.options['pause_event'] = dict(active=True, sequence=self.options['pause_event']['sequence'] + 1,
+                                          source=source, filename=self.options['filename'], reason=reason, detail=detail)
 
     def actions(self):
         o = self.options
@@ -119,6 +135,7 @@ class Simulation:
                 next_progress = milestones[index] / entry['seconds']
                 o.update(job_state='paused', color_change_pending=True,
                          pause_reason=f'Cambio de color {index + 1}/{len(milestones)}: confirmar con Reanudar')
+                self.report_pause('gcode', 'filament_change', o['pause_reason'])
             consumed = max(0, (next_progress - o['progress']) * duration / o['speed_factor'])
             o['print_duration'] += consumed
             o['progress'] = next_progress
@@ -126,6 +143,7 @@ class Simulation:
                              round(.2 + next_progress * 9.8, 2), round(next_progress * 100, 2)]
             if next_progress >= 1:
                 o.update(job_state='complete', pause_reason='')
+                self.clear_pause_report()
         return o != before
 
     def action(self, action, payload):
@@ -145,7 +163,13 @@ class Simulation:
                      extruder_target=entry['hotend'], bed_target=entry['bed'], speed_factor=1,
                      extrude_factor=1, fan_speed=0)
         elif action == 'pause':
+            source = payload.get('source', 'unknown')
+            reason = payload.get('reason', 'manual')
+            detail = payload.get('detail', '')
+            if source not in ('unknown', 'sensor', 'gcode', 'web', 'screen', 'ai') or not isinstance(reason, str) or len(reason.encode()) > 31 or not isinstance(detail, str) or len(detail.encode()) > 191:
+                raise ValueError('Origen o motivo de pausa invalido')
             o.update(job_state='paused', pause_reason='Pausa manual')
+            self.report_pause(source, reason, detail)
         elif action == 'resume':
             if o['color_change_pending']:
                 o['color_changes_done'] += 1
@@ -207,6 +231,8 @@ class Simulation:
             o.update({key: 0 if key == 'delay_post' else False for key in FAULT_KEYS})
         elif action == 'gcode':
             self.gcode(payload.get('script', ''))
+        if o['job_state'] != 'paused':
+            self.clear_pause_report()
         # disconnect_ws is handled by the transport, history by the console.
 
     def gcode(self, script):
@@ -222,8 +248,17 @@ class Simulation:
             params = dict(token.split('=', 1) for token in tokens[1:] if '=' in token)
             words = {key.upper(): float(value) for key, value in
                      re.findall(r'([XYZESF])\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)', ' '.join(tokens[1:]), re.I)}
-            if command in ('PAUSE', 'RESUME', 'CANCEL_PRINT', 'FIRMWARE_RESTART', 'RESTART', 'SDCARD_RESET_FILE', 'M112'):
-                self.action(dict(PAUSE='pause', RESUME='resume', CANCEL_PRINT='cancel', FIRMWARE_RESTART='recover',
+            if command in ('PAUSE', 'JC_PAUSE'):
+                if command == 'JC_PAUSE' and o['job_state'] == 'paused':
+                    continue
+                self.action('pause', dict(source=params.get('SOURCE', 'unknown').lower(),
+                            reason=params.get('REASON', 'manual').lower(), detail=params.get('DETAIL', '')))
+            elif command == 'JC_PAUSE_REPORT':
+                self.report_pause(params.get('SOURCE', 'unknown').lower(), params.get('REASON', 'manual').lower(), params.get('DETAIL', ''))
+            elif command == 'JC_PAUSE_CLEAR':
+                if o['job_state'] != 'paused': self.clear_pause_report()
+            elif command in ('RESUME', 'CANCEL_PRINT', 'FIRMWARE_RESTART', 'RESTART', 'SDCARD_RESET_FILE', 'M112'):
+                self.action(dict(RESUME='resume', CANCEL_PRINT='cancel', FIRMWARE_RESTART='recover',
                                  RESTART='recover', SDCARD_RESET_FILE='standby', M112='emergency')[command], {})
             elif command == 'SDCARD_PRINT_FILE':
                 self.action('start', dict(filename=params.get('FILENAME', '')))
@@ -264,7 +299,7 @@ class Simulation:
                 elif name and name not in o['excluded_objects']:
                     o['excluded_objects'].append(name)
             elif command == 'M600':
-                self.action('pause', {})
+                self.action('pause', dict(source='gcode', reason='filament_change'))
                 o['pause_reason'] = 'Cambio de color manual'
             else:
                 o['last_macro'] = line

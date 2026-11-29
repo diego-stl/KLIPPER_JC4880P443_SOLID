@@ -108,6 +108,14 @@ extern "C" void klipper_client_snapshot(klipper_snapshot_t *out) {
   out->raw_state = public_state(raw, c.connected);
   out->state = public_state(visible, c.connected);
   out->pause_pending = c.pause.pending;
+  c.pause_reason.expire(now_ms());
+  out->pause_request_pending = c.pause_reason.request_id && c.status.printState() != "paused";
+  out->pause_source = c.connected ? c.pause_reason.origin : K_PAUSE_UNKNOWN;
+  out->pause_reason_confirmed = c.connected && c.pause_reason.confirmed;
+  copy_text(out->pause_reason, sizeof(out->pause_reason), c.connected ? c.pause_reason.reason : "");
+  copy_text(out->pause_detail, sizeof(out->pause_detail), c.connected ? c.pause_reason.detail : "");
+  out->extrude_permission_valid = c.status.extrudePermissionValid;
+  out->can_extrude = c.status.canExtrude;
   out->job_id = c.job_id;
   out->hotend_temperature = c.status.hotendTemp;
   out->hotend_target = c.status.hotendTarget;
@@ -285,6 +293,22 @@ extern "C" bool klipper_client_set_print_tuning_with_context(
                                 nullptr, false, expected_generation, 0,
                                 int(control), expected_job_id, context);
 }
+extern "C" bool klipper_client_filament(klipper_filament_action_t action,
+                                       unsigned amount, uint32_t expected_generation,
+                                       uint32_t expected_job_id, uint32_t context) {
+  if (!FilamentControl::value(action, amount)) return false;
+  const std::string script = action == K_FILAMENT_HEAT
+      ? "M104 S" + std::to_string(amount)
+      : "SAVE_GCODE_STATE NAME=JC_PANEL_E\nM83\nG1 E" +
+        std::string(action == K_FILAMENT_RETRACT ? "-" : "") +
+        std::to_string(amount) + " F300\nRESTORE_GCODE_STATE NAME=JC_PANEL_E MOVE=0";
+  return klipper::client.enqueue(script, nullptr, false, expected_generation,
+                                0, -1, 0, context, int(action), expected_job_id);
+}
+extern "C" bool klipper_client_pause(uint32_t expected_generation, uint32_t expected_job_id) {
+  return expected_job_id && klipper::client.enqueue("PAUSE SOURCE=screen REASON=manual",
+      nullptr, false, expected_generation, 0, -1, 0, 0, -1, 0, expected_job_id);
+}
 extern "C" bool klipper_client_emergency_stop(void) {
   return klipper::client.enqueue("EMERGENCIA", "/printer/emergency_stop", true);
 }
@@ -412,14 +436,18 @@ void Client::publish(const Command &cmd, CommandStatus st,
 }
 void Client::finish_command(const Command &command, CommandStatus status,
                             const std::string &message, bool priority) {
+  if (command.panel_pause_job)
+    pause_reason.localResult(command.id, status == CommandStatus::Completed, now_ms());
   settleCommandBatch(
       status, priority,
       [&](CommandStatus settled) { publish(command, settled, message); },
       [&] { discard("Lote detenido tras fallo: verificar antes de repetir"); });
 }
 void Client::discard(const std::string &reason) {
-  for (const auto &c : commands)
+  for (const auto &c : commands) {
+    if (c.panel_pause_job) pause_reason.localResult(c.id, false, now_ms());
     publish(c, CommandStatus::Rejected, reason);
+  }
   commands.clear();
 }
 bool Client::pop(Result &r) {
@@ -453,7 +481,7 @@ void Client::sync_endpoint(const device_network_snapshot_t &) {
     command = {};
   }
   connected = false;
-  invalidate_tuning();
+  invalidate_live_controls();
   const auto error_revision = status.klippy.revision + 1;
   status = {};
   status.klippy.revision = error_revision;
@@ -491,7 +519,8 @@ void Client::sync_endpoint(const device_network_snapshot_t &) {
 }
 bool Client::enqueue(const std::string &script, const char *path, bool priority,
                      uint32_t expected_generation, uint32_t reset_job,
-                     int tuning_control, uint32_t tuning_job, uint32_t context) {
+                     int tuning_control, uint32_t tuning_job, uint32_t context,
+                     int filament_control, uint32_t filament_job, uint32_t panel_pause_job) {
   device_network_snapshot_t net{};
   device_network_snapshot(&net);
   sync_endpoint(net);
@@ -508,6 +537,27 @@ bool Client::enqueue(const std::string &script, const char *path, bool priority,
   Command c{++next_command, net.endpoint_generation, script,
             path ? path : "/printer/gcode/script", reset_job};
   c.context = context;
+  if (panel_pause_job) {
+    if (pause_command_supported) c.script = "JC_PAUSE SOURCE=screen REASON=manual";
+    c.panel_pause_job = panel_pause_job;
+    c.panel_pause_epoch = pause_epoch;
+    pause_reason.expire(now_ms());
+    if (pause_reason.request_id || !panel_pause_current(c)) {
+      publish(c, CommandStatus::Rejected, "Pausa ya pendiente o trabajo modificado");
+      return false;
+    }
+  }
+  if (filament_control >= 0) {
+    c.filament_control = filament_control;
+    c.filament_job = filament_job;
+    c.filament_epoch = filament_epoch;
+    c.filament_state = status.printState();
+    if (!filament_current(c)) {
+      publish(c, CommandStatus::Rejected,
+              "Filamento bloqueado: boquilla fria, sin permiso o trabajo modificado");
+      return false;
+    }
+  }
   if (tuning_control >= 0) {
     c.tuning_control = tuning_control;
     c.tuning_job = tuning_job;
@@ -552,8 +602,10 @@ bool Client::enqueue(const std::string &script, const char *path, bool priority,
       priorities.push_front(c);
     else
       priorities.push_back(c);
-  } else
+  } else {
     commands.push_back(c);
+    if (c.panel_pause_job) pause_reason.localRequest(c.id, now_ms());
+  }
   publish(c, CommandStatus::Pending, "Orden pendiente");
   return true;
 }
@@ -585,10 +637,27 @@ void Client::request(unsigned kind, const std::string &filename) {
   requests |= kind;
   ++revision;
 }
-void Client::invalidate_tuning() {
+void Client::invalidate_live_controls() {
   status.speedFactorValid = status.flowFactorValid = status.fanSpeedValid = false;
   status.speedPercent = status.flowPercent = status.fanPercent = 0;
   ++tuning_epoch;
+  status.extrudePermissionValid = status.canExtrude = false;
+  ++filament_epoch;
+  pause_reason = {};
+  pause_command_supported = false;
+  ++pause_epoch;
+}
+bool Client::panel_pause_current(const Command &command) const {
+  return PauseReason::requestAllowed(connected, status.printState(),
+      generation, command.generation, job_id, command.panel_pause_job,
+      pause_epoch, command.panel_pause_epoch);
+}
+bool Client::filament_current(const Command &command) const {
+  return FilamentControl::bindingCurrent(connected, status.printState(),
+      command.filament_state, filament_epoch, command.filament_epoch,
+      generation, command.generation, job_id, command.filament_job,
+      static_cast<klipper_filament_action_t>(command.filament_control),
+      status.extrudePermissionValid, status.canExtrude);
 }
 bool Client::tuning_current(const Command &command) const {
   const bool valid = command.tuning_control == K_TUNING_SPEED ? status.speedFactorValid
@@ -602,7 +671,7 @@ HttpResponse Client::http(const device_network_snapshot_t &net,
                           const std::string &path, const std::string *body,
                           size_t limit, unsigned timeout, uint32_t reset_job,
                           uint32_t metadata_id, bool background_metadata,
-                          const Command *tuning) {
+                          const Command *guarded) {
   HttpResponse r;
   if (!current(net.endpoint_generation))
     return r;
@@ -622,15 +691,17 @@ HttpResponse Client::http(const device_network_snapshot_t &net,
     return HttpResponse{409, true, "{\"error\":{\"message\":\"Trabajo modificado antes de enviar reset\"}}"};
   };
   if (!reset_still_current()) return rejected_reset();
-  const auto tuning_still_current = [&] {
-    if (!tuning) return true;
+  const auto controls_still_current = [&] {
+    if (!guarded) return true;
     std::lock_guard<std::mutex> lock(mutex);
-    return tuning_current(*tuning);
+    return (guarded->tuning_control < 0 || tuning_current(*guarded)) &&
+           (guarded->filament_control < 0 || filament_current(*guarded)) &&
+           (!guarded->panel_pause_job || panel_pause_current(*guarded));
   };
-  const auto rejected_tuning = [] {
-    return HttpResponse{409, true, "{\"error\":{\"message\":\"Trabajo o ajuste modificado antes de enviar\"}}"};
+  const auto rejected_controls = [] {
+    return HttpResponse{409, true, "{\"error\":{\"message\":\"Trabajo, permiso de extrusion o ajuste modificado antes de enviar\"}}"};
   };
-  if (!tuning_still_current()) return rejected_tuning();
+  if (!controls_still_current()) return rejected_controls();
   const std::string url = "http://" + std::string(net.moonraker_host) + ":" +
                           std::to_string(net.moonraker_port) + path;
   esp_http_client_config_t cfg{};
@@ -646,7 +717,7 @@ HttpResponse Client::http(const device_network_snapshot_t &net,
     esp_http_client_set_header(h, "Content-Type", "application/json");
   const auto began = now_ms();
   if (!current(net.endpoint_generation) || !query_still_current() ||
-      !tuning_still_current() ||
+      !controls_still_current() ||
       esp_http_client_open(h, body ? body->size() : 0) != ESP_OK) {
     esp_http_client_cleanup(h);
     return r;
@@ -660,10 +731,10 @@ HttpResponse Client::http(const device_network_snapshot_t &net,
       esp_http_client_cleanup(h);
       return rejected_reset();
     }
-    if (!current(net.endpoint_generation) || !tuning_still_current()) {
+    if (!current(net.endpoint_generation) || !controls_still_current()) {
       esp_http_client_close(h);
       esp_http_client_cleanup(h);
-      return rejected_tuning();
+      return rejected_controls();
     }
     size_t sent = 0;
     while (sent < body->size() && now_ms() - began < timeout &&
@@ -770,7 +841,8 @@ void Client::command_worker(bool priority) {
       cJSON_Delete(obj);
     }
     auto r = http(net, c.path, &payload, 8192, priority ? 5000 : 120000,
-                  c.reset_job, 0, false, c.tuning_control >= 0 ? &c : nullptr);
+                  c.reset_job, 0, false,
+                  c.tuning_control >= 0 || c.filament_control >= 0 || c.panel_pause_job ? &c : nullptr);
     cJSON *doc = r.complete
                      ? cJSON_ParseWithLength(r.data.data(), r.data.size())
                      : nullptr;
@@ -845,7 +917,7 @@ void Client::query_worker() {
     if (work == 32)
       fetch_metadata(net, filename, 0, true);
     if (work == 64)
-      discover_timelapse(net);
+      discover_optional(net);
   }
 }
 void Client::fetch_files(const device_network_snapshot_t &net) {
@@ -1137,8 +1209,34 @@ void Client::fetch_metadata(const device_network_snapshot_t &net,
   }
 }
 
+static PauseReason::Field<std::string> pause_report_from(cJSON *s) {
+  PauseReason::Field<std::string> out;
+  auto macro = item(s, "gcode_macro _JC_PAUSE_REASON");
+  if (!macro) return out;
+  auto event = item(macro, "event");
+  // Deltas omitting this atomic variable retain the previous record.
+  if (cJSON_IsObject(macro) && !event) return out;
+  out.present = true;
+  if (!cJSON_IsObject(event)) return out;
+  auto active = item(event, "active"), seq = item(event, "sequence"),
+       source = item(event, "source"), file = item(event, "filename"),
+       reason = item(event, "reason"), detail = item(event, "detail");
+  if (!cJSON_IsBool(active) || !cJSON_IsNumber(seq) || !std::isfinite(seq->valuedouble) ||
+      seq->valuedouble < 0 || seq->valuedouble > UINT32_MAX || std::floor(seq->valuedouble) != seq->valuedouble ||
+      !cJSON_IsString(source) || !cJSON_IsString(file) || !cJSON_IsString(reason) || !cJSON_IsString(detail) ||
+      std::strlen(text(file)) > 255 || std::strlen(text(reason)) > 31 || std::strlen(text(detail)) > 191)
+    return out;
+  const auto origin = PauseReason::source(std::string(text(source)));
+  if (origin == K_PAUSE_UNKNOWN && std::strcmp(text(source), "unknown")) return out;
+  const bool is_active = cJSON_IsTrue(active);
+  if (is_active && (seq->valuedouble == 0 || !*text(file))) return out;
+  out.valid = true;
+  out.report = {is_active, uint32_t(seq->valuedouble), origin, text(file), text(reason), text(detail)};
+  return out;
+}
 static MoonrakerStatusDelta<std::string> delta_from(cJSON *s) {
   MoonrakerStatusDelta<std::string> d;
+  d.pauseReport = pause_report_from(s);
   auto fp = [](cJSON *o, const char *key) {
     auto p = item(o, key);
     float value{};
@@ -1148,6 +1246,10 @@ static MoonrakerStatusDelta<std::string> delta_from(cJSON *s) {
   };
   d.hotendTemp = fp(item(s, "extruder"), "temperature");
   d.hotendTarget = fp(item(s, "extruder"), "target");
+  const auto extruder = item(s, "extruder");
+  const auto permission = item(extruder, "can_extrude");
+  if (permission || (extruder && !cJSON_IsObject(extruder)))
+    d.extrudePermission = {true, cJSON_IsBool(permission) != 0, cJSON_IsTrue(permission) != 0};
   d.bedTemp = fp(item(s, "heater_bed"), "temperature");
   d.bedTarget = fp(item(s, "heater_bed"), "target");
   d.progress = fp(item(s, "virtual_sdcard"), "progress");
@@ -1178,7 +1280,7 @@ void Client::unavailable(const std::string &reason) {
   if (ws_generation != generation)
     return;
   connected = false;
-  invalidate_tuning();
+  invalidate_live_controls();
   error = reason;
   ++revision;
 }
@@ -1227,26 +1329,36 @@ static bool optional_bool(cJSON *p, bool &value) {
   }
   return false;
 }
-void Client::discover_timelapse(const device_network_snapshot_t &net) {
+void Client::discover_optional(const device_network_snapshot_t &net) {
   auto list = http(net, "/printer/objects/list", nullptr, 128 * 1024, 5000);
   cJSON *doc = list.complete && list.code == 200 ? cJSON_ParseWithLength(list.data.data(), list.data.size()) : nullptr;
-  bool found = false;
+  bool found = false, found_reason = false, found_pause_command = false;
   cJSON *object = nullptr;
-  cJSON_ArrayForEach(object, item(item(doc, "result"), "objects"))
+  cJSON_ArrayForEach(object, item(item(doc, "result"), "objects")) {
     if (std::strcmp(text(object), "gcode_macro TIMELAPSE_TAKE_FRAME") == 0) found = true;
+    if (std::strcmp(text(object), "gcode_macro _JC_PAUSE_REASON") == 0) found_reason = true;
+    if (std::strcmp(text(object), "gcode_macro JC_PAUSE") == 0) found_pause_command = true;
+  }
   cJSON_Delete(doc);
-  if (!found || !current(net.endpoint_generation)) return;
-  auto query = http(net, "/printer/objects/query?gcode_macro%20TIMELAPSE_TAKE_FRAME=is_paused,takingframe", nullptr, 16384, 5000);
+  if ((!found && !found_reason) || !current(net.endpoint_generation)) return;
+  std::string path = "/printer/objects/query?";
+  if (found) path += "gcode_macro%20TIMELAPSE_TAKE_FRAME=is_paused,takingframe";
+  if (found_reason) path += std::string(found ? "&" : "") + "gcode_macro%20_JC_PAUSE_REASON=event";
+  auto query = http(net, path, nullptr, 16384, 5000);
   doc = query.complete && query.code == 200 ? cJSON_ParseWithLength(query.data.data(), query.data.size()) : nullptr;
-  auto macro = item(item(item(doc, "result"), "status"), "gcode_macro TIMELAPSE_TAKE_FRAME");
+  auto queried = item(item(doc, "result"), "status");
+  auto macro = item(queried, "gcode_macro TIMELAPSE_TAKE_FRAME");
   bool a{}, b{};
   const bool compatible = optional_bool(item(macro, "is_paused"), a) |
                           optional_bool(item(macro, "takingframe"), b);
+  const bool reason_compatible = pause_report_from(queried).valid;
   cJSON_Delete(doc);
-  if (!compatible) return;
+  if (!compatible && !reason_compatible) return;
   std::lock_guard<std::recursive_mutex> guard(protocol);
   if (ws_generation != net.endpoint_generation || !current(net.endpoint_generation)) return;
-  timelapse_supported = true;
+  timelapse_supported = compatible;
+  pause_reason_supported = reason_compatible;
+  pause_command_supported = reason_compatible && found_pause_command;
   // The query establishes schema compatibility only. The live subscription is
   // the freshness authority; an HTTP response must not manufacture a signal.
   if (subscribed) subscribe(true);
@@ -1260,7 +1372,7 @@ void Client::subscribe(bool augment_timelapse) {
                          "virtual_sdcard", "webhooks",   "toolhead",
                          "gcode_move", "fan"};
   const char *fields[][5] = {
-      {"temperature", "target", nullptr},
+      {"temperature", "target", "can_extrude", nullptr},
       {"temperature", "target", nullptr},
       {"filename", "state", "print_duration", nullptr},
       {"progress", nullptr},
@@ -1279,6 +1391,11 @@ void Client::subscribe(bool augment_timelapse) {
     cJSON_AddItemToArray(fields, cJSON_CreateString("is_paused"));
     cJSON_AddItemToArray(fields, cJSON_CreateString("takingframe"));
     cJSON_AddItemToObject(objects, "gcode_macro TIMELAPSE_TAKE_FRAME", fields);
+  }
+  if (pause_reason_supported) {
+    auto fields = cJSON_CreateArray();
+    cJSON_AddItemToArray(fields, cJSON_CreateString("event"));
+    cJSON_AddItemToObject(objects, "gcode_macro _JC_PAUSE_REASON", fields);
   }
   send_rpc("printer.objects.subscribe", augment_timelapse ? timelapse_id : subscribe_id, params);
 }
@@ -1316,7 +1433,10 @@ bool Client::apply(cJSON *obj, double eventtime, bool snapshot) {
     auto klippy = std::move(status.klippy);
     status = {};
     status.klippy = std::move(klippy);
+    pause_reason = {};
+    ++pause_epoch;
     ++tuning_epoch;
+    ++filament_epoch;
   }
   cJSON *timelapse = item(obj, "gcode_macro TIMELAPSE_TAKE_FRAME");
   bool signal_changed = optional_bool(item(timelapse, "is_paused"), timelapse_paused);
@@ -1333,10 +1453,16 @@ bool Client::apply(cJSON *obj, double eventtime, bool snapshot) {
               previous_fan = status.fanPercent;
   const auto apply_delta = [&](const MoonrakerStatusDelta<std::string> &value) {
     const auto previous = status.printState();
+    const bool previous_permission = status.extrudePermissionValid && status.canExtrude;
     const bool speed_valid = status.speedFactorValid,
                flow_valid = status.flowFactorValid,
                fan_valid = status.fanSpeedValid;
     status.apply(value);
+    pause_reason.update(status.printState(), status.filename, value.pauseReport, now_ms());
+    if (previous != status.printState()) ++pause_epoch;
+    if (previous != status.printState() ||
+        (previous_permission && !(status.extrudePermissionValid && status.canExtrude)))
+      ++filament_epoch;
     if (previous != status.printState() ||
         (speed_valid && !status.speedFactorValid) ||
         (flow_valid && !status.flowFactorValid) ||
@@ -1390,7 +1516,9 @@ bool Client::apply(cJSON *obj, double eventtime, bool snapshot) {
        ((status.jobState == "printing" || status.jobState == "paused") &&
         (terminalJob(previous_state) || previous_state == "standby")));
   if (new_job) {
+    ++pause_epoch;
     ++tuning_epoch;
+    ++filament_epoch;
     if (++job_id == 0) ++job_id;
     job_filename = status.filename;
     job_duration = status.printDuration;
@@ -1424,7 +1552,7 @@ bool Client::apply(cJSON *obj, double eventtime, bool snapshot) {
   }
   pause.update(status.printState(), now_ms(), snapshot);
   connected = subscribed && status.klippy.state == "ready";
-  if (!connected) invalidate_tuning();
+  if (!connected) invalidate_live_controls();
   if (snapshot || previous_speed_valid != status.speedFactorValid ||
       previous_flow_valid != status.flowFactorValid || previous_fan_valid != status.fanSpeedValid ||
       previous_speed != status.speedPercent || previous_flow != status.flowPercent ||
@@ -1467,11 +1595,12 @@ void Client::message(const std::string &payload) {
       if (!shutdown) {
         subscribed = false;
         timelapse_supported = timelapse_taking = timelapse_paused = false;
+        pause_reason_supported = false;
         last_event = -1;
       }
       server_id = printer_id = subscribe_id = timelapse_id = 0;
       connected = false;
-      invalidate_tuning();
+      invalidate_live_controls();
       status.klippy.apply({true, shutdown ? "shutdown" :
                           method == "notify_klippy_ready" ? "ready" : "disconnected"});
       if (shutdown) {
@@ -1513,8 +1642,10 @@ void Client::message(const std::string &payload) {
       timelapse_id = 0;
       auto result = item(doc, "result"), time = item(result, "eventtime");
       if (item(doc, "error") || !cJSON_IsNumber(time) ||
-          !apply(item(result, "status"), number(time, -1), false))
-        timelapse_supported = false;
+          !apply(item(result, "status"), number(time, -1), false)) {
+        timelapse_supported = pause_reason_supported = false;
+        pause_command_supported = false;
+      }
     } else if (si || pi || sub) {
       if (si)
         server_id = 0;
@@ -1552,11 +1683,12 @@ void Client::message(const std::string &payload) {
               return;
             }
             connected = false;
-            invalidate_tuning();
+            invalidate_live_controls();
             if (status.klippy.state == "disconnected" || status.klippy.state == "startup" ||
                 (status.klippy.state == "ready" && was_faulted)) {
               subscribed = false;
               timelapse_supported = timelapse_taking = timelapse_paused = false;
+              pause_reason_supported = false;
               last_event = -1;
               before_snapshot.clear();
             }
@@ -1586,6 +1718,7 @@ void Client::ws_event(int32_t id, esp_websocket_event_data_t *ev) {
     subscribed = false;
     server_id = printer_id = subscribe_id = timelapse_id = 0;
     timelapse_supported = timelapse_taking = timelapse_paused = false;
+    pause_reason_supported = false;
     last_event = -1;
     before_snapshot.clear();
     frame.clear();
@@ -1600,6 +1733,7 @@ void Client::ws_event(int32_t id, esp_websocket_event_data_t *ev) {
     subscribed = false;
     server_id = printer_id = subscribe_id = timelapse_id = 0;
     timelapse_supported = timelapse_taking = timelapse_paused = false;
+    pause_reason_supported = false;
     frame.clear();
     fragmented = false;
     unavailable("WebSocket desconectado: recuperando conexion");
@@ -1662,7 +1796,7 @@ void Client::ws_worker() {
     if (!net.has_ip || !net.moonraker_host[0]) {
       std::lock_guard<std::mutex> lock(mutex);
       connected = false;
-      invalidate_tuning();
+      invalidate_live_controls();
       error = net.moonraker_host[0] ? "WiFi sin IP"
                                     : "Configure Moonraker por consola";
     }
@@ -1700,7 +1834,8 @@ void Client::ws_worker() {
         auto now = now_ms();
         if (timelapse_id && now - rpc_sent >= 5000) {
           timelapse_id = 0;
-          timelapse_supported = false;
+          timelapse_supported = pause_reason_supported = false;
+          pause_command_supported = false;
         }
         if (((server_id || printer_id || subscribe_id) &&
              now - rpc_sent >= 10000) ||
